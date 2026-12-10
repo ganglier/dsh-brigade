@@ -1,0 +1,21 @@
+# 依赖
+node_modules/
+
+# brigade 运行时产物：worktree 与账本不进公开仓库（含本机路径）
+.worktrees/
+brigade/
+cowork/
+
+# 日志与本地环境
+*.log
+.DS_Store
+
+# 测试覆盖率
+coverage/
+
+# npm pack output
+dist/
+*.tgz
+
+# 本地工具目录
+.workbuddy/

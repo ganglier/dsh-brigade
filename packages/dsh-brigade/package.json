@@ -1,0 +1,81 @@
+{
+  "name": "dsh-brigade",
+  "version": "0.15.2",
+  "description": "brigade v3 for DeepSeek Harness: registry-driven multi-agent collaboration with agent worktrees, write-domain guard, evidence-backed close, integration-verified merge and three communication channels.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ganglier/dsh-brigade.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ganglier/dsh-brigade/issues"
+  },
+  "homepage": "https://github.com/ganglier/dsh-brigade#readme",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "test",
+    "cordis.patch.yml",
+    "README.md",
+    "IMPLEMENTATION.md",
+    "INSTALL.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs && node test/faults.mjs && node test/protocol.mjs && node test/governance.mjs && node test/perf.mjs && node test/concurrency.mjs && node test/adoption.mjs && node test/hardening.mjs && node test/ui.mjs"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [],
+      "immediately": true
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "catalog": {
+      "category": "workflow",
+      "summary": {
+        "zh": "按 docs/v3-*.md 规格实现的协作插件：注册表真源、agent 级 worktree 隔离、写域 guard、证据化收口、integration 候选验证后发布、board/inbox/broadcast 三通道。",
+        "en": "Collaboration plugin implementing the docs/v3-*.md spec: registry source of truth, agent-level worktree isolation, write-domain guard, evidence-backed close, integration-candidate merge, and board/inbox/broadcast channels."
+      },
+      "capabilities": [
+        "fs",
+        "git",
+        "tools"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "plugin",
+    "multi-agent",
+    "orchestration",
+    "brigade",
+    "agent-worktree",
+    "git-worktree"
+  ]
+}

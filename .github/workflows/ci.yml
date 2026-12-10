@@ -1,0 +1,21 @@
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    # macOS 目前只做信息性验证：realpath / 符号链接语义与 Linux 不同，
+    # 相关用例若失败不应挡住主线合并（结果仍需人工跟进）。
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run plugin tests
+        run: npm --prefix packages/dsh-brigade test

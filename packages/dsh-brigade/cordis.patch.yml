@@ -1,0 +1,26 @@
+# dsh-brigade bundle patch.
+#
+# Mounts one HOST plugin: the brigade registry, the eight `brigade_*` tools, the
+# write-domain guard, the three-channel communication store and the `/brigade`
+# human command.
+#
+# Everything is anchored on the canonical main worktree of the repository that
+# contains the session cwd; `brigade/` lives there and nowhere else.
+- insert:
+    - id: brigade
+      name: 'dsh-brigade'
+      # config:
+      #   # Extra paths that count as shared contract space (R2), on top of
+      #   # `docs/contracts`, `src/shared` and `migrations`.
+      #   sharedPaths: []
+      #
+      #   # Restrict the tools to root sessions only (default: every session).
+      #   rootOnly: false
+      #
+      #   # Root orchestration guard: a root session may plan and publish, but it
+      #   # must delegate a planned/ready executable step instead of implementing
+      #   # it itself. Set false only for an explicitly root-owned task.
+      #   enforceRootDelegation: true
+      #
+      #   # Per-command timeout for an acceptance check, in milliseconds.
+      #   acTimeoutMs: 300000
