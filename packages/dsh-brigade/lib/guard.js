@@ -9,7 +9,7 @@
 import { appendFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { brigadeError, isbrigadePath, isWithin, localDay, normalizeRel, nowIso, parentOf } from './util.js';
-import { brigadePaths, isOccupying, loadPolicy, loadRegistry, saveNode } from './store.js';
+import { activeWorkflowFor, brigadePaths, isOccupying, loadPolicy, loadRegistry, saveNode } from './store.js';
 import { computeAffected, freezeFor, receiptsCover, writeBroadcast } from './comms.js';
 import { mainBusy } from './coordinator.js';
 import { cwdFor } from './context.js';
@@ -274,6 +274,7 @@ export function evaluateWrite(exec, options = {}) {
   const name = String(exec?.name ?? '');
   const nodes = cachedNodes(mainRoot);
   const node = bindingOf(nodes, facts.sessionId);
+  const scope = activeWorkflowFor(nodes, facts);
   const worktree = node?.isolation?.path ? join(mainRoot, node.isolation.path) : undefined;
 
   // 1. Not a write: allowed.
@@ -306,7 +307,7 @@ export function evaluateWrite(exec, options = {}) {
   } else if (SHELL_TOOLS.has(name)) {
     const command = exec?.arguments?.command;
     if (typeof command !== 'string' || command === '') return undefined;
-    if (!facts.isRoot) {
+    if (!facts.isRoot && (node || scope.steps.length > 0)) {
       const denial = childShellDenial(command, mainRoot);
       if (denial) return denied(denial.code, denial.message, denial.fix, { resolved: exitsFor(mainRoot, node) });
     }
@@ -367,8 +368,11 @@ export function evaluateWrite(exec, options = {}) {
     }
   }
 
-  // 5. A non-root agent with no bound node has nothing to write inside.
+  // 5. A non-root agent with no bound node has nothing to write inside — but
+  // only while it is a child of a running brigade root. Other sessions in the
+  // same repository (the old all-repo binding gate) keep their own workflow.
   if (!facts.isRoot && !node) {
+    if (scope.steps.length === 0) return undefined;
     return denied(
       'E_NOT_CLAIMED',
       `session ${facts.sessionId || '(unknown)'} is not bound to a node`,
@@ -382,18 +386,18 @@ export function evaluateWrite(exec, options = {}) {
   // long task planned eight stages and then implemented them in the root session,
   // so no subagent ever claimed a node.
   if (facts.isRoot) {
+    // A root with no active step of its own is another session's workflow:
+    // no root log, barrier wait, or sensitivity bookkeeping on its writes.
+    if (scope.steps.length === 0) return undefined;
     if (options.config?.enforceRootDelegation !== false) {
-      const pending = [...nodes.values()].filter(
-        (candidate) =>
-          candidate.kind === 'step' &&
-          !['done', 'abandoned'].includes(candidate.status) &&
-          (candidate.owned_paths?.write ?? []).some((root) => targets.some((path) => isWithin(path, root))),
+      const pending = scope.steps.filter((candidate) =>
+        (candidate.owned_paths?.write ?? []).some((root) => targets.some((path) => isWithin(path, root))),
       );
       if (pending.length > 0) {
         return denied(
           'E_DELEGATE_REQUIRED',
           `root is implementing ${pending.map((candidate) => candidate.task_id).join(', ')} directly; a planned step must be delegated`,
-          `brigade_claim({task_id:"${pending[0].task_id}", reserve_only:true, agent_target:"..."}) then spawn a subagent; the subagent claims and implements it. Set enforceRootDelegation:false only for an explicit root-owned task.`,
+          `brigade_claim({task_id:"${pending[0].task_id}", reserve_only:true}) then spawn a subagent; reuse affinity.selected_session_id when returned. Set enforceRootDelegation:false only for an explicit root-owned task.`,
           { nodes: pending.map((candidate) => candidate.task_id) },
         );
       }

@@ -19,8 +19,10 @@ import {
 } from './util.js';
 import {
   addBranchWorktree,
+  checkedOutBranch,
   gitRaw,
   addDetachedWorktree,
+  bootstrapWorktree,
   headOf,
   isAncestor,
   isIgnored,
@@ -51,11 +53,13 @@ import {
   mainTreeDiagnostics,
   ctxFor,
   dependentsOf,
+  planDigest,
   refreshed,
   sessionOf,
   wrap,
 } from './toolkit.js';
 import { bindingOf } from './guard.js';
+import { delegateApproval, loadAutomation, logEvent, policyAllows } from './automation.js';
 import {
   abortOperation,
   beginOperation,
@@ -78,9 +82,21 @@ const RECIPES = {
 
 const VAGUE = /(优化一下|完善一下|搞一下|处理一下|improve it|refactor it)/i;
 
+/** The one fix line every approval refusal prints. */
+function approvalFix(code, taskId, config) {
+  if (code === 'E_AUTOMATION_DENIED' || code === 'E_AUTOMATION_EXPIRED') {
+    return `The automation lease is revoked or expired; a human runs /brigade automate on … or /brigade approve ${taskId}.`;
+  }
+  if (code === 'E_APPROVAL_STALE') {
+    const hours = Number(config.approvalTtlHours) > 0 ? config.approvalTtlHours : 24;
+    return `The approval no longer matches (plan or lease changed, or older than ${hours}h); a human re-runs /brigade approve ${taskId}.`;
+  }
+  return `A human runs /brigade approve ${taskId} or enables /brigade automate on --hours N [--merge] (the model cannot approve itself).`;
+}
+
 const output = {
   schema: { type: 'object', additionalProperties: true },
-  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 };
 
 /** Allocate or keep the slug for a logical agent id. */
@@ -208,9 +224,25 @@ function reportedlyMissing(acceptIds, done) {
   return [...acceptIds].some((id) => !named.has(id));
 }
 
-/** Path-like tokens shared between the stated boundary and scope.out. */
+/** Bigrams too generic to prove that a Chinese boundary came from scope.out. */
+const UNDERSTANDING_STOP_BIGRAMS = new Set([
+  '不改', '不做', '不动', '不写', '不碰', '不要', '不能', '不得', '文件', '内容',
+  '任何', '其它', '其他', '范围', '发生',
+]);
+
+/** Path-like tokens and CJK bigrams shared between the stated boundary and scope.out. */
 function tokenize(text) {
-  return (String(text).toLowerCase().match(/[a-z0-9_@.\-/]{2,}/g) ?? []).filter((token) => token.length >= 2);
+  const lower = String(text).toLowerCase();
+  const tokens = new Set(
+    (lower.match(/[a-z0-9_@.\-/]{2,}/g) ?? []).filter((token) => token.length >= 2),
+  );
+  for (const run of lower.match(/[\u4e00-\u9fff]+/g) ?? []) {
+    for (let i = 0; i + 1 < run.length; i += 1) {
+      const gram = run.slice(i, i + 2);
+      if (!UNDERSTANDING_STOP_BIGRAMS.has(gram)) tokens.add(gram);
+    }
+  }
+  return [...tokens];
 }
 
 /** Threshold check for a step: files, AC count, domains, level/kind. */
@@ -339,14 +371,15 @@ function normalizeInput(input, { mainRoot, nodes, batchIds, mode }) {
   if (!Number.isInteger(maxFiles) || maxFiles < 1 || maxFiles > 10) {
     fail('E_STEP_TOO_BIG', `${taskId}: max_files must be an integer 1–10`, 'Keep a step small; 3 is the default.');
   }
+  const kind = input.kind ?? (input.accept ? 'step' : 'container');
   const readOnly = (input.owned_paths?.read_only ?? recipe?.read_only ?? []).map(normalizeRel);
   if (readOnly.some((path) => path === null)) {
     fail('E_INVALID_PATH', `${taskId}: owned_paths.read_only contains an illegal path`, 'Use repo-relative paths without "..".');
   }
-  if (readOnly.length === 0 && !input.owned_paths?.read_only_none_reason) {
+  // Containers never execute; only a step needs to name the interfaces it assumes.
+  if (kind === 'step' && readOnly.length === 0 && !input.owned_paths?.read_only_none_reason) {
     fail('E_INVALID_PATH', `${taskId}: owned_paths.read_only must be non-empty or carry read_only_none_reason`, 'Name the interface you assume, or say why there is none.');
   }
-  const kind = input.kind ?? (input.accept ? 'step' : 'container');
   const parent = parentId ? nodes.get(parentId) ?? batchIds.get(parentId) : undefined;
   // Steps are level 4–5; containers are level 1–3. A step without an explicit
   // level defaults to 4 (a child under a deeper container may be level 5), so a
@@ -381,6 +414,7 @@ function normalizeInput(input, { mainRoot, nodes, batchIds, mode }) {
   const record = {
     task_id: taskId,
     parent_id: parentId,
+    root_session_id: null,
     tree_path: [],
     title: input.title ?? taskId,
     intent,
@@ -593,7 +627,7 @@ export function planTools({ resolveMainRoot, config, host }) {
               level: { type: 'number', description: '1 板块 / 2 小板块 / 3 功能块 / 4 步骤 / 5 子步骤' },
               order: { type: 'number' },
               template: { type: 'string', enum: ['schema:migration', 'api:contract', 'feature:handler', 'refactor:rename', 'docs:spec'] },
-              agent_target: { type: 'string', description: 'Preferred affinity agent key' },
+              agent_target: { type: 'string', description: 'Pin an existing agent; omit to let reserve recall and reuse a candidate' },
               affinity_key: { type: 'string' },
               contracts: { type: 'array', items: { type: 'object', additionalProperties: true } },
               memory_scope: { type: 'object', additionalProperties: true },
@@ -622,6 +656,7 @@ export function planTools({ resolveMainRoot, config, host }) {
         const blocked = [];
         for (const input of inputs) {
           const record = normalizeInput(input, { mainRoot, nodes, batchIds: batch, mode });
+          record.root_session_id = sessionOf(exec).id || null;
           record.tree_path = [...(record.parent_id ? [record.parent_id] : []), record.task_id];
           // Pre-check ①: write-domain overlap against occupying nodes.
           // Containers never execute or claim, so their rollup domain is not a lock.
@@ -684,6 +719,7 @@ export function planTools({ resolveMainRoot, config, host }) {
         // Memory loop + affinity are L2 features (`06` §8): below L2 the plan is
         // registration only, so recall and candidate ranking are skipped.
         const tier = loadPolicy(mainRoot).tier ?? 'L2';
+        const automation = loadAutomation(mainRoot);
         const mainDirty = gitRaw(mainRoot, ['status', '--porcelain']).stdout.split(/\r?\n/).filter(Boolean).length;
         const degradedMemory = host?.hasMemory?.() === false;
         for (const record of batch.values()) {
@@ -740,20 +776,60 @@ export function planTools({ resolveMainRoot, config, host }) {
           }
           if (tier !== 'L2') warnings.push({ task_id: record.task_id, code: 'W_TIER', tier, note: 'affinity/lessons are L2 features' });
           if (degradedMemory) warnings.push({ task_id: record.task_id, code: 'W_L2A_HINTS', note: 'l2a keys are hints only; scoped recall is not implemented' });
-          // Every step starts planned and unapproved; /brigade approve is what
-          // flips it to ready. Nothing here may self-approve: a fast step
-          // publishes straight to main, so it is the most consent-worthy
-          // publish path, not the least.
+          // Every step starts planned. A human signature flips it to ready; the
+          // only other writer is an automation lease the human enabled with
+          // `/brigade automate`, and even then only inside the lease's bounds.
           record.status = 'planned';
           record.approval = null;
-          warnings.push({
-            task_id: record.task_id,
-            code: 'W_APPROVAL_PENDING',
-            fix: `/brigade approve ${record.task_id} (or --all to release every planned step)`,
-          });
+          const lease = automation ? policyAllows(record, automation) : { ok: false, reason: 'no automation lease' };
+          if (automation && lease.ok) {
+            record.approval = delegateApproval(automation, planDigest(record));
+            record.status = 'ready';
+            logEvent(mainRoot, {
+              event: 'auto_approve',
+              task_id: record.task_id,
+              grant: automation.grant_id,
+              paths: record.owned_paths.write,
+            });
+            warnings.push({
+              task_id: record.task_id,
+              code: 'W_AUTO_APPROVED',
+              grant: automation.grant_id,
+              note: automation.allow_merge
+                ? 'inside the automation lease; merge also allowed'
+                : 'inside the automation lease; merge still needs a human (allow_merge=false)',
+            });
+          } else {
+            if (automation) {
+              logEvent(mainRoot, {
+                event: 'auto_denied',
+                task_id: record.task_id,
+                grant: automation.grant_id,
+                reason: lease.reason,
+              });
+            }
+            warnings.push({
+              task_id: record.task_id,
+              code: 'W_APPROVAL_PENDING',
+              ...(automation ? { reason: lease.reason } : {}),
+              fix: `/brigade approve ${record.task_id} (or --all to release every planned step)`,
+            });
+          }
         }
         // Persist parents before children so `children[]` is never dangling.
-        const ordered = [...batch.values()].sort((a, b) => a.task_id.length - b.task_id.length || a.task_id.localeCompare(b.task_id));
+        // Sort by parent-chain depth, not id: same-length ids such as
+        // T-329 (parent) / T-327 (child) made the id sort save the parent last
+        // and overwrite the children that had just been appended.
+        const depthOf = (record, seen) => {
+          const parent = record.parent_id ? (batch.get(record.parent_id) ?? all.get(record.parent_id)) : undefined;
+          if (!parent || seen.has(record.task_id)) return 0;
+          seen.add(record.task_id);
+          return 1 + depthOf(parent, seen);
+        };
+        const ordered = [...batch.values()]
+          .map((record, index) => ({ record, index, depth: depthOf(record, new Set()) }))
+          .sort((a, b) => a.depth - b.depth || a.index - b.index)
+          .map((entry) => entry.record);
         for (const record of ordered) {
           // Use the live parent record: batch children are persisted one at a
           // time, and `all` still holds the pre-batch snapshot. Reading `all`
@@ -761,7 +837,7 @@ export function planTools({ resolveMainRoot, config, host }) {
           const parent = record.parent_id ? (nodes.get(record.parent_id) ?? all.get(record.parent_id)) : undefined;
           if (parent) {
             const parentChildren = [...new Set([...(parent.children ?? []), record.task_id])];
-            const savedParent = saveNode(mainRoot, { ...parent, children: parentChildren, status: parent.status === 'planned' && parentChildren.length >= 2 ? parent.status : parent.status });
+            const savedParent = saveNode(mainRoot, { ...parent, children: parentChildren });
             nodes.set(savedParent.task_id, savedParent);
             all.set(savedParent.task_id, savedParent);
           }
@@ -777,11 +853,11 @@ export function planTools({ resolveMainRoot, config, host }) {
         cascadeContainerDone(mainRoot);
         refreshed(mainRoot);
         const needsHuman = created
-          .filter((entry) => entry.kind === 'step' && entry.status === 'planned')
+          .filter((entry) => entry.kind === 'step' && entry.status === 'planned' && nodes.get(entry.task_id)?.approval?.by !== 'delegate')
           .map((entry) => ({
             task_id: entry.task_id,
             action: `/brigade approve ${entry.task_id}`,
-            reason: 'no step is claimable until a human writes approval.by=human',
+            reason: 'no step is claimable until a human (or an automation lease) writes approval',
           }));
         return { created, blocked, warnings, mode, tier, needs_human: needsHuman, main_tree: { dirty: mainDirty } };
       }, { label: 'brigade_plan' })(args, exec);
@@ -805,6 +881,7 @@ export function planTools({ resolveMainRoot, config, host }) {
         },
         agent_target: { type: 'string', description: 'Logical agent id, e.g. dev-api:auth' },
         kind: { type: 'string', enum: ['reuse', 'spawn'] },
+        include_context: { type: 'boolean', description: 'Also return context_spec on reserve (default false; the bound child receives it)' },
         understanding: {
           type: 'object',
           additionalProperties: false,
@@ -848,15 +925,9 @@ export function planTools({ resolveMainRoot, config, host }) {
     const handoff = args.handoff === true ? handoffNode(mainRoot, node, nodes, session) : undefined;
     if (handoff) node = nodes.get(node.task_id);
     assertSessionRecoverable(node, session);
-    const approvalCode = approvalProblem(node, config.approvalTtlHours);
+    const approvalCode = approvalProblem(node, config.approvalTtlHours, loadAutomation(mainRoot));
     if (approvalCode) {
-      fail(
-        approvalCode,
-        `${node.task_id} needs a current human approval before claim`,
-        approvalCode === 'E_APPROVAL_STALE'
-          ? `The approval is older than ${Number(config.approvalTtlHours) > 0 ? config.approvalTtlHours : 24}h; a human re-runs /brigade approve ${node.task_id}.`
-          : `A human runs /brigade approve ${node.task_id} (the model cannot approve itself).`,
-      );
+      fail(approvalCode, `${node.task_id} needs a current approval before claim`, approvalFix(approvalCode, node.task_id, config));
     }
     if (node.status !== 'ready') {
       fail('E_NOT_CLAIMED', `${node.task_id} is ${node.status}, not ready`, 'Wait for the pre-check to pass and the approval to land.');
@@ -957,6 +1028,7 @@ export function planTools({ resolveMainRoot, config, host }) {
             branch,
             base_commit: headOf(mainRoot),
           };
+    assertWorktreeBranch(mainRoot, isolation);
     const token = sha1(`${node.task_id}:${session.id}:${nowIso()}:${Math.random()}`).slice(0, 24);
     const reservedUntil = new Date(Date.now() + 30 * 60_000).toISOString();
     const next = {
@@ -980,7 +1052,16 @@ export function planTools({ resolveMainRoot, config, host }) {
     nodes.set(saved.task_id, saved);
     touchAgent(mainRoot, agentId, slug, saved, { affinity_key: saved.affinity.key });
     refreshed(mainRoot);
-    const spec = contextSpec(mainRoot, saved, nodes);
+    // A handoff must open a new session; a normal reserve can resume the
+    // selected agent's latest host session instead of paying for a cold start.
+    const priorSession = handoff
+      ? undefined
+      : recalledPick?.session_id ?? (loadAgentLedger(mainRoot, slug)?.session_ids ?? []).filter(Boolean).at(-1);
+    // The root reserved the node; the bound child receives context_spec from
+    // brigade_claim (bind). Repeating the whole brief in the reserve reply just
+    // pays for it twice and bloats the root's context.
+    const spec = args.include_context === true ? contextSpec(mainRoot, saved, nodes) : undefined;
+    const bindCall = `brigade_claim({task_id:"${saved.task_id}", reserve_token:"${token}", understanding:{goal,not_do,done}})`;
     return {
       task_id: saved.task_id,
       reserve_token: token,
@@ -998,16 +1079,20 @@ export function planTools({ resolveMainRoot, config, host }) {
               : belowThreshold
                 ? 'spawn-below-reuseMinTier'
                 : 'default',
+        ...(priorSession ? { selected_session_id: priorSession } : {}),
         reuse_min_tier: reuseMinTier,
         tier: recalledPick?.tier,
         reasons: recalledPick?.reasons,
         need_delta: recalledPick?.need_delta,
         candidates: recalled.slice(0, 3),
       },
-      context_spec: spec,
-      next: handoff
-        ? `Handoff armed for ${agentId}: start a NEW agent session and have it call brigade_claim({task_id:"${saved.task_id}", reserve_token:"${token}", understanding:{goal,not_do,done}}). It continues in the existing worktree (${saved.isolation?.path}), base and node_head unchanged.`
-        : `Start (or reuse) agent ${agentId}; it calls brigade_claim({task_id:"${saved.task_id}", reserve_token:"${token}", understanding:{goal,not_do,done}}).`,
+      ...(spec ? { context_spec: spec } : {}),
+      next: `${handoff
+        ? `Handoff armed for ${agentId}: start a NEW agent session and have it call ${bindCall}. It continues in the existing worktree (${saved.isolation?.path}), base and node_head unchanged.`
+        : priorSession
+          ? `Reuse agent ${agentId} (host session ${priorSession}): send this step to that existing agent; it calls ${bindCall}.`
+          : `Start agent ${agentId}; it calls ${bindCall}.`} `
+        + 'Final report: ≤6 lines (node | status | artifacts | risks); long findings in a file, no pasted bodies or interim messages.',
     };
   }
 
@@ -1042,6 +1127,7 @@ export function planTools({ resolveMainRoot, config, host }) {
       blocked_reason: null,
       progress: { fingerprint: null, count: 0 },
       handoff: { from_session: owner, to_session: session.id, at: nowIso() },
+      root_session_id: session.id,
       assigned_agent: { ...node.assigned_agent, session_id: null, reserved_until: null, reserve_token: null },
       notes: [
         ...(node.notes ?? []),
@@ -1080,15 +1166,9 @@ export function planTools({ resolveMainRoot, config, host }) {
     }
     assertSessionRecoverable(node, session);
     assertUnderstanding(node, args.understanding);
-    const approvalCode = approvalProblem(node, config.approvalTtlHours);
+    const approvalCode = approvalProblem(node, config.approvalTtlHours, loadAutomation(mainRoot));
     if (approvalCode) {
-      fail(
-        approvalCode,
-        `${node.task_id} needs a current human approval before claim`,
-        approvalCode === 'E_APPROVAL_STALE'
-          ? `The approval is older than ${Number(config.approvalTtlHours) > 0 ? config.approvalTtlHours : 24}h; a human re-runs /brigade approve ${node.task_id}.`
-          : `A human runs /brigade approve ${node.task_id} (the model cannot approve itself).`,
-      );
+      fail(approvalCode, `${node.task_id} needs a current approval before claim`, approvalFix(approvalCode, node.task_id, config));
     }
     assertBaselineClean(mainRoot, node);
     const agentId = node.assigned_agent?.target;
@@ -1106,6 +1186,7 @@ export function planTools({ resolveMainRoot, config, host }) {
         if (node.flow === 'full') {
           const worktree = join(mainRoot, isolation.path);
           if (!isolation.branch) isolation.branch = `brigade/agent/${slug}`;
+          assertWorktreeBranch(mainRoot, isolation);
           if (!tryExists(worktree)) {
             const op = beginOperation(mainRoot, {
               kind: 'full-claim',
@@ -1124,6 +1205,9 @@ export function planTools({ resolveMainRoot, config, host }) {
             markOperation(mainRoot, op, 'created');
             faultPoint('claim-worktree-after-create');
           }
+          // An existing worktree may predate the main tree's node_modules or
+          // .venv (deps installed later); re-run bootstrap so each claim sees them.
+          bootstrapWorktree(worktree, mainRoot);
           if (!nodeBase && !node.node_head) {
             // Only a node with no history syncs; a resumed node keeps its base.
             if (!sourceClean(worktree, ['brigade'])) {
@@ -1157,6 +1241,7 @@ export function planTools({ resolveMainRoot, config, host }) {
           // publishes, beta/gamma then E_MAIN_BASE_MOVED).
           const fastBase = headOf(mainRoot);
           const created = !tryExists(worktree);
+          assertWorktreeBranch(mainRoot, isolation);
           if (created) {
             const op = beginOperation(mainRoot, {
               kind: 'fast-claim',
@@ -1179,6 +1264,7 @@ export function planTools({ resolveMainRoot, config, host }) {
             markOperation(mainRoot, op, 'created');
             faultPoint('fast-claim-after-create');
           }
+          bootstrapWorktree(worktree, mainRoot);
           if (created) {
             isolation.base_commit = fastBase;
             nodeBase = fastBase;
@@ -1257,6 +1343,20 @@ export function planTools({ resolveMainRoot, config, host }) {
 
 function tryExists(path) {
   return existsSync(path);
+}
+
+/** Never reuse `.worktrees/<slug>` when it is checked out on another branch. */
+function assertWorktreeBranch(mainRoot, isolation) {
+  if (!isolation?.path || !isolation?.branch) return;
+  const worktree = join(mainRoot, isolation.path);
+  if (!tryExists(worktree)) return;
+  const actual = checkedOutBranch(worktree);
+  if (actual === isolation.branch) return;
+  fail(
+    'E_WORKTREE_BRANCH_MISMATCH',
+    `existing worktree ${isolation.path} is on ${actual || 'a detached or unreadable HEAD'}, expected ${isolation.branch}`,
+    `Remove or relocate ${isolation.path} (git worktree remove --force <path>) or use another agent_target; a claim never reuses a worktree on a different branch.`,
+  );
 }
 
 /** Two write domains meet when either contains the other (segment boundary). */

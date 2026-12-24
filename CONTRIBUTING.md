@@ -14,7 +14,7 @@
 npm --prefix packages/dsh-brigade test
 ```
 
-该命令依次运行 `smoke`、`faults`、`protocol`、`governance`、`perf`、`concurrency`、`adoption`、`hardening`、`ui`，全部只用 Node 内置模块与本地 `lib/`。单跑某个脚本：
+该命令依次运行 `smoke`、`faults`、`protocol`、`governance`、`perf`、`concurrency`、`automation`、`adoption`、`hardening`、`ui`，全部只用 Node 内置模块与本地 `lib/`。单跑某个脚本：
 
 ```bash
 node packages/dsh-brigade/test/smoke.mjs

@@ -14,9 +14,10 @@ import {
   loadRegistry,
   renderTree,
 } from './store.js';
-import { buildNodeInjection } from './inject.js';
+import { handoffLines } from './handoff.js';
 import { invalidateGuardCache } from './guard.js';
 import { contentHash, listBoard, listBroadcasts, listInbox } from './comms.js';
+import { policyDigest } from './automation.js';
 import { cwdFor } from './context.js';
 
 /** Structured tool envelope: every tool answers `{ok}` and never throws bare. */
@@ -260,13 +261,25 @@ export function approved(node) {
 /**
  * What blocks a node, approval-wise? Returns the brigade error code or undefined.
  *
- * - E_APPROVAL_REQUIRED: no human approval record at all.
+ * - E_APPROVAL_REQUIRED: no approval record at all.
  * - E_APPROVAL_STALE: approved, but older than `approvalTtlHours` (default 24
- *   hours; 0 disables expiry). A stale consent is not consent: the human
- *   approved an earlier plan, not necessarily the step being claimed now.
- * Callers pass the result straight to fail(); the message names the command.
+ *   hours; 0 disables expiry), or its plan/policy changed since it was signed.
+ * - E_AUTOMATION_DENIED / E_AUTOMATION_EXPIRED: a delegate (machine) approval
+ *   whose lease was revoked or has run out. A lease is the human's signature on
+ *   a bounded scope, so it can expire; it can never outlive its grant.
+ * Callers pass the automation lease (or undefined) when the node may carry a
+ * delegate approval; human approvals ignore it.
  */
-export function approvalProblem(node, ttlHours = 24) {
+export function approvalProblem(node, ttlHours = 24, automation) {
+  if (node.approval?.by === 'delegate') {
+    if (!automation || automation.enabled !== true) return 'E_AUTOMATION_DENIED';
+    const expected = policyDigest(automation);
+    if (automation.policy_hash !== expected || node.approval.policy_hash !== expected) return 'E_APPROVAL_STALE';
+    const expires = Date.parse(node.approval.expires_at ?? automation.expires_at ?? '');
+    if (!Number.isFinite(expires) || Date.now() > expires) return 'E_AUTOMATION_EXPIRED';
+    if (!node.approval.plan_hash || node.approval.plan_hash !== planDigest(node)) return 'E_APPROVAL_STALE';
+    return undefined;
+  }
   if (!approved(node)) return 'E_APPROVAL_REQUIRED';
   // An approval binds the plan it was given for (TEST P0-4). Adding a write
   // domain, an acceptance check or changing dependencies invalidates it.
@@ -316,12 +329,6 @@ export function mainTreeDiagnostics(mainRoot, node) {
 export function contextSpec(mainRoot, node, nodes) {
   const slug = node.isolation?.agent_slug ?? '';
   const briefFile = join(mainRoot, 'brigade', 'branches', slug, '_memory.md');
-  let brief = '';
-  try {
-    brief = readFileSync(briefFile, 'utf8');
-  } catch {
-    brief = '';
-  }
   const broadcasts = listBroadcasts(mainRoot).filter((entry) =>
     (entry.affected ?? []).some((affected) => affected.task_id === node.task_id),
   );
@@ -338,12 +345,17 @@ export function contextSpec(mainRoot, node, nodes) {
       depends_on: node.depends_on ?? [],
       accept: node.accept ?? [],
     },
-    brief: { path: briefFile, lines: brief.split(/\r?\n/).slice(0, 12) },
+    // The same digest is injected on every request (once, not twice at bind).
+    handoff: handoffLines(mainRoot, node, { maxNotes: 3, maxDocs: 4, includeGoal: false }),
+    brief: {
+      path: briefFile,
+      hint: 'full brief: brigade_query({view:"node", compact:false}); do not read brigade/ directly',
+    },
     facts: node.memory_scope?.l2a_keys ?? [],
     comms: {
-      board: board.map((entry) => ({ seq: entry.seq, topic: entry.topic, kind: entry.kind })),
+      board: board.slice(-5).map((entry) => ({ seq: entry.seq, topic: entry.topic, kind: entry.kind })),
       broadcasts: broadcasts.slice(-5).map((entry) => ({ id: entry.id, change: entry.predicted_change })),
-      inbox: inbox.map((entry) => ({ kind: entry.data.kind, from: entry.data.from, task_id: entry.data.task_id })),
+      inbox: inbox.slice(-5).map((entry) => ({ rel: entry.rel, kind: entry.data.kind, from: entry.data.from, task_id: entry.data.task_id })),
     },
     isolation: node.isolation,
     main_tree: (() => {
@@ -361,13 +373,7 @@ export function contextSpec(mainRoot, node, nodes) {
         return { dirty: 0, note: 'unknown' };
       }
     })(),
-    guard: {
-      write: node.owned_paths?.write ?? [],
-      read_only: node.owned_paths?.read_only ?? [],
-      brigade_only: true,
-    },
-    accept: node.accept ?? [],
-    injection: buildNodeInjection(mainRoot, node, { sessionId: node.assigned_agent?.session_id }),
+    rules: 'Edit only isolation.path; final report ≤6 lines; long findings → file; cross-node blocker/handoff → one brigade_post notice/request; no host interim messages.',
   };
 }
 
@@ -410,9 +416,11 @@ export function affinityCandidates(mainRoot, node) {
       continue;
     }
     const needDelta = decision.needDelta;
+    const sessionId = (ledger.session_ids ?? []).filter(Boolean).at(-1);
     candidates.push({
       agent: ledger.agent_id,
       agent_slug: ledger.slug,
+      ...(sessionId ? { session_id: sessionId } : {}),
       tier: decision.tier,
       reasons,
       lifecycle: ledger.status,

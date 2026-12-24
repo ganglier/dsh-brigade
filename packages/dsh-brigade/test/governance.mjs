@@ -313,6 +313,7 @@ const handed = await call(
 );
 assert.equal(handed.handoff?.from_session, 'sess-many', JSON.stringify(handed.handoff));
 assert.equal(loadRegistry(repo).get(manyId).status, 'ready', 'handoff re-arms the node');
+assert.equal(loadRegistry(repo).get(manyId).root_session_id, 'sess-root', 'handoff transfers the workflow root');
 assert.ok(existsSync(manyWt), 'handoff preserves the existing worktree');
 const handoffExec = child('sess-many-2');
 await call(
@@ -458,6 +459,53 @@ for (const id of ['T-901.1', 'T-901.2']) {
 const parent = loadRegistry(repo).get('T-901');
 await call('brigade_update', { task_id: 'T-901', patch: { notes: [{ kind: 'decision', one_line: 'cascade trigger' }] } }, root);
 assert.equal(loadRegistry(repo).get('T-901').status, 'done', JSON.stringify(parent.status));
+
+// Same-length ids sort the parent after its children when compared as strings.
+step('cascade: a batch with same-length parent/child ids keeps every child on the parent');
+const sameLength = await call(
+  'brigade_plan',
+  {
+    mode: 'expand',
+    nodes: [
+      {
+        task_id: 'T-929',
+        title: 'same-length parent',
+        intent: 'container whose id sorts after its children',
+        scope: { in: ['src/gov'], out: [] },
+        owned_paths: { write: ['src/gov'], read_only_none_reason: 'fixture container' },
+        kind: 'container',
+        level: 3,
+      },
+      {
+        task_id: 'T-927',
+        parent_id: 'T-929',
+        title: 'same-length child one',
+        intent: 'child saved before the parent at the same id length',
+        scope: { in: ['src/gov'], out: ['不改 docs/'] },
+        owned_paths: { write: ['src/gov/same-1.txt'], read_only_none_reason: 'fixture' },
+        accept: [accepted],
+        flow: 'fast',
+      },
+      {
+        task_id: 'T-928',
+        parent_id: 'T-929',
+        title: 'same-length child two',
+        intent: 'second child saved before the parent at the same id length',
+        scope: { in: ['src/gov'], out: ['不改 docs/'] },
+        owned_paths: { write: ['src/gov/same-2.txt'], read_only_none_reason: 'fixture' },
+        accept: [accepted],
+        flow: 'fast',
+      },
+    ],
+  },
+  root,
+);
+assert.equal(sameLength.blocked.length, 0, JSON.stringify(sameLength.blocked));
+assert.deepEqual(
+  [...(loadRegistry(repo).get('T-929').children ?? [])].sort(),
+  ['T-927', 'T-928'],
+  'persisting parents before children must not depend on id length',
+);
 
 // A wait-for ring is a deadlock, not slow work: the edge that closes it is refused.
 writeInbox(repo, { from: 'dev-600', to: 'root', task_id: 'T-900', kind: 'request', body: 'need a grant' });

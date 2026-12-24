@@ -7,7 +7,7 @@
  *  5. the write guard can be switched off for a deployment.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -19,8 +19,9 @@ import { postTools } from '../lib/tools-post.js';
 import { installCommands } from '../lib/commands.js';
 import { evaluateWrite, installGuard } from '../lib/guard.js';
 import { childShellDenial, shellWriteTargets } from '../lib/guard.js';
-import { loadRegistry, saveNode } from '../lib/store.js';
+import { brigadePaths, loadRegistry, saveNode } from '../lib/store.js';
 import { protocolFull, protocolSection, unboundSection } from '../lib/inject.js';
+import { createBoardEntry, freezeFor, listBoard } from '../lib/comms.js';
 
 const repo = mkdtempSync(join(tmpdir(), 'brigade-hardening-'));
 const steps = [];
@@ -81,6 +82,7 @@ const claim = async (id, agent, sessionId) => {
   const current = loadRegistry(repo).get(id);
   if (current?.status === 'planned' && current.approval?.by !== 'human') await approveAll();
   const reserved = await call('brigade_claim', { task_id: id, reserve_only: true, agent_target: agent }, root);
+  assert.equal('context_spec' in reserved, false, 'reserve replies are compact by default');
   const exec = child(sessionId);
   await call(
     'brigade_claim',
@@ -116,6 +118,7 @@ writeFileSync(join(cnWt, 'src', '中文', '说明.md'), '# 中文说明\n\n内�
 await call('brigade_update', { task_id: cnId, patch: { notes: [{ kind: 'decision', one_line: '中文路径 fixture' }] } }, cnExec);
 const cnClosed = await call('brigade_close', { task_id: cnId, summary: '中文交付' }, cnExec);
 assert.equal(cnClosed.status, 'merging');
+assert.equal(loadRegistry(repo).get(cnId).last_summary, '中文交付', 'close persists the handoff summary for the next reader');
 const cnMerged = await call('brigade_merge', { task_id: cnId }, root);
 assert.deepEqual(cnMerged.status, ['done'], JSON.stringify(cnMerged));
 assert.ok(existsSync(join(repo, 'src', '中文', '说明.md')), 'the non-ASCII file reached the main tree');
@@ -132,11 +135,16 @@ const recallPlan = await planOne({
 });
 const recallId = recallPlan.created[0].task_id;
 await approveAll();
-const recalled = await call('brigade_claim', { task_id: recallId, reserve_only: true }, root);
+const recalled = await call('brigade_claim', { task_id: recallId, reserve_only: true, include_context: true }, root);
+assert.ok(recalled.context_spec?.main_tree, 'include_context:true explicitly returns the full brief');
 assert.equal(recalled.affinity.source, 'host-recall', JSON.stringify(recalled.affinity));
 assert.equal(recalled.affinity.selected, 'dev-cn', JSON.stringify(recalled.affinity));
 assert.equal(recalled.isolation.path, '.worktrees/dev-cn');
-assert.ok((recalled.affinity.candidates ?? []).some((candidate) => candidate.agent === 'dev-cn'));
+assert.equal(recalled.affinity.selected_session_id, 'sess-cn', 'reserve exposes the selected agent host session for reuse');
+assert.ok(
+  (recalled.affinity.candidates ?? []).some((candidate) => candidate.agent === 'dev-cn' && candidate.session_id === 'sess-cn'),
+  'reuse candidates carry the latest bound session id',
+);
 
 // ── 3. judge acceptance ─────────────────────────────────────────────────────
 step('judge: host-side acceptance counts Han characters, rows and citations');
@@ -448,10 +456,30 @@ const panelResult = await command.handler({ rawInput: 'panel', agent: root.agent
 assert.equal(panelResult.kind, 'success', panelResult.text);
 assert.match(panelResult.text, /next /);
 
+step('query: compact tree/node are the default and the full view is opt-in');
+const compactNode = await call('brigade_query', { view: 'node', task_id: cnId }, root);
+const fullNode = await call('brigade_query', { view: 'node', task_id: cnId, compact: false }, root);
+for (const field of ['affinity', 'lessons_used', 'notes', 'evidence', 'assessments', 'impacts']) {
+  assert.equal(compactNode.node[field], undefined, `compact node omits ${field}`);
+}
+assert.equal('memory' in compactNode, false, 'compact node omits branch memory');
+assert.ok('memory' in fullNode, 'compact:false returns branch memory');
+assert.ok(JSON.stringify(compactNode).length < JSON.stringify(fullNode).length, 'compact node is smaller');
+const compactTree = await call('brigade_query', { view: 'tree' }, root);
+const fullTree = await call('brigade_query', { view: 'tree', compact: false }, root);
+const compactRow = compactTree.nodes.find((node) => node.task_id === cnId);
+const fullRow = fullTree.nodes.find((node) => node.task_id === cnId);
+assert.deepEqual(Object.keys(compactRow).sort(), ['flow', 'kind', 'status', 'task_id', 'title']);
+assert.ok(Array.isArray(fullRow.write), 'compact:false tree carries write domains');
+
 step('injection: the compact protocol stays under budget and points at the full one');
 assert.ok(protocolSection().length <= 1800, `compact protocol ${protocolSection().length} chars`);
 assert.match(protocolSection(), /brigade_query.*help/s);
+assert.match(protocolSection(), /Short reports.*≤6 lines/);
 assert.match(protocolFull(), /full protocol/);
+assert.match(protocolFull(), /compact:false/);
+assert.match(protocolFull(), /≤6 lines/);
+assert.match(protocolFull(), /refused payload/);
 assert.ok(protocolFull().length > protocolSection().length);
 
 step('guard: quoted code is not a redirect; a child cannot push or rewrite main');
@@ -466,16 +494,355 @@ step('inject: an unbound child learns why a write fails');
 const unbound = unboundSection();
 assert.match(unbound, /E_NOT_CLAIMED/);
 assert.match(unbound, /brigade_claim/);
+assert.match(unbound, /≤6 lines/);
+assert.match(unbound, /refused content/);
 
 step('guard: a forward-slash main root (Git on Windows) is not a symlink escape');
 const insideFile = join(repo, 'src', 'probe.txt');
 mkdirSync(join(repo, 'src'), { recursive: true });
 writeFileSync(insideFile, 'probe\n');
+git('add', '-A');
+git('commit', '-m', 'probe fixture');
 const fwdRoot = repo.replace(/\\/g, '/');
 assert.equal(
   evaluateWrite({ name: 'edit', arguments: { file_path: insideFile }, agent: { id: 'sess-probe', session: { header: { cwd: fwdRoot } } } }, { mainRoot: fwdRoot }),
   undefined,
   'an absolute write inside a forward-slash root must pass, not read as a symlink escape',
+);
+
+step('merge: container cascade is committed with the merge metadata');
+const cascadePlan = await call(
+  'brigade_plan',
+  {
+    mode: 'expand',
+    nodes: [
+      {
+        task_id: 'T-925',
+        title: 'merge cascade container',
+        intent: 'container whose children are merged and whose auto-done state is committed',
+        scope: { in: ['src/mc'], out: ['不改 README.md'] },
+        owned_paths: { write: ['src/mc'], read_only_none_reason: 'container fixture' },
+        kind: 'container',
+        level: 3,
+      },
+      {
+        task_id: 'T-923',
+        parent_id: 'T-925',
+        title: 'merge cascade child a',
+        intent: 'first child merged through the full flow',
+        scope: { in: ['src/mc'], out: ['不改 README.md'] },
+        owned_paths: { write: ['src/mc/a.txt'], read_only: ['README.md'] },
+        accept: [accepted],
+        flow: 'full',
+        agent_target: 'dev-mc-a',
+      },
+      {
+        task_id: 'T-924',
+        parent_id: 'T-925',
+        title: 'merge cascade child b',
+        intent: 'second child merged through the full flow',
+        scope: { in: ['src/mc'], out: ['不改 README.md'] },
+        owned_paths: { write: ['src/mc/b.txt'], read_only: ['README.md'] },
+        accept: [accepted],
+        flow: 'full',
+        agent_target: 'dev-mc-b',
+      },
+    ],
+  },
+  root,
+);
+assert.equal(cascadePlan.blocked.length, 0, JSON.stringify(cascadePlan.blocked));
+assert.deepEqual(
+  [...(loadRegistry(repo).get('T-925').children ?? [])].sort(),
+  ['T-923', 'T-924'],
+  'the batch must retain both children on the same-length parent',
+);
+for (const [id, file, agent] of [
+  ['T-923', 'a.txt', 'dev-mc-a'],
+  ['T-924', 'b.txt', 'dev-mc-b'],
+]) {
+  await approveAll();
+  const { exec } = await claim(id, agent, `sess-${id}`);
+  const worktree = join(repo, loadRegistry(repo).get(id).isolation.path);
+  mkdirSync(join(worktree, 'src', 'mc'), { recursive: true });
+  writeFileSync(join(worktree, 'src', 'mc', file), 'fixture\n');
+  await call('brigade_update', { task_id: id, patch: { notes: [{ kind: 'decision', one_line: 'merge cascade fixture' }] } }, exec);
+  await call('brigade_close', { task_id: id, summary: 'merge cascade fixture' }, exec);
+  await call('brigade_merge', { task_id: id }, root);
+  assert.equal(loadRegistry(repo).get(id).status, 'done');
+}
+assert.equal(loadRegistry(repo).get('T-925').status, 'done', 'the container should be done after both merges');
+assert.equal(
+  git('status', '--porcelain', '--', 'brigade/registry/T-925.json'),
+  '',
+  'container auto-done must be part of the merge commit, not left uncommitted',
+);
+assert.match(git('show', 'HEAD:brigade/registry/T-925.json'), /"status": "done"/);
+
+step('plan: containers need no read_only declaration; steps still do');
+const containerPlan = await call(
+  'brigade_plan',
+  {
+    mode: 'expand',
+    nodes: [
+      {
+        task_id: 'T-940',
+        title: 'container without read-only',
+        intent: 'container that declares only the write domain it groups',
+        scope: { in: ['src/ro'], out: ['不改 docs/'] },
+        owned_paths: { write: ['src/ro'] },
+        kind: 'container',
+        level: 3,
+      },
+      {
+        task_id: 'T-941',
+        parent_id: 'T-940',
+        title: 'read-only child a',
+        intent: 'first step under the container without a read-only declaration',
+        scope: { in: ['src/ro'], out: ['不改 docs/'] },
+        owned_paths: { write: ['src/ro/a.txt'], read_only_none_reason: 'fixture' },
+        accept: [accepted],
+        flow: 'fast',
+      },
+      {
+        task_id: 'T-942',
+        parent_id: 'T-940',
+        title: 'read-only child b',
+        intent: 'second step under the container without a read-only declaration',
+        scope: { in: ['src/ro'], out: ['不改 docs/'] },
+        owned_paths: { write: ['src/ro/b.txt'], read_only_none_reason: 'fixture' },
+        accept: [accepted],
+        flow: 'fast',
+      },
+    ],
+  },
+  root,
+);
+assert.equal(containerPlan.blocked.length, 0, JSON.stringify(containerPlan.blocked));
+assert.equal(loadRegistry(repo).get('T-940').owned_paths.read_only?.length ?? 0, 0);
+const bareStep = await expectError(
+  'brigade_plan',
+  {
+    mode: 'direct',
+    nodes: [
+      {
+        task_id: 'T-943',
+        title: 'step without read-only',
+        intent: 'a step must still declare its assumed interfaces or why there are none',
+        scope: { in: ['src/ro'], out: ['不改 docs/'] },
+        owned_paths: { write: ['src/ro/c.txt'] },
+        accept: [accepted],
+        flow: 'fast',
+      },
+    ],
+  },
+  root,
+  'E_INVALID_PATH',
+);
+assert.match(bareStep.message, /read_only/);
+
+step('guard: a foreign root and child keep their own workflow in the same repo');
+assert.equal(loadRegistry(repo).get('T-941').root_session_id, 'sess-root');
+const otherRoot = { agent: { id: 'sess-other', session: { header: { cwd: repo } } } };
+const otherChild = { agent: { id: 'sess-other-child', session: { header: { cwd: repo, parentSession: 'sess-other' } } } };
+assert.equal(
+  evaluateWrite(
+    { agent: otherRoot.agent, name: 'write', arguments: { file_path: join(repo, 'src', 'ro', 'a.txt') } },
+    { mainRoot: repo },
+  ),
+  undefined,
+  'another root may write a path owned by a different root\'s planned step',
+);
+assert.equal(
+  evaluateWrite(
+    { agent: otherChild.agent, name: 'write', arguments: { file_path: join(repo, 'src', 'free', 'x.txt') } },
+    { mainRoot: repo },
+  ),
+  undefined,
+  'another root\'s unbound child must not be forced to claim a node',
+);
+assert.equal(
+  evaluateWrite(
+    { agent: otherChild.agent, name: 'pwsh', arguments: { command: 'git push origin main' } },
+    { mainRoot: repo },
+  ),
+  undefined,
+  'another root\'s child keeps its own shell workflow',
+);
+const activeChild = { agent: { id: 'sess-active-child', session: { header: { cwd: repo, parentSession: 'sess-root' } } } };
+assert.match(
+  String(evaluateWrite(
+    { agent: activeChild.agent, name: 'pwsh', arguments: { command: 'git push origin main' } },
+    { mainRoot: repo },
+  )),
+  /E_SHELL_FORBIDDEN/,
+  'an active root\'s child still cannot push',
+);
+const rootLogDir = brigadePaths(repo).rootLog;
+const rootLogText = existsSync(rootLogDir)
+  ? readdirSync(rootLogDir).map((file) => readFileSync(join(rootLogDir, file), 'utf8')).join('\n')
+  : '';
+assert.ok(!rootLogText.includes('"session":"sess-other"'), 'a foreign root write must not be logged by this run');
+
+step('board: legacy empty refs stay a list and an effective freeze is enforced');
+const boardDir = join(repo, 'brigade', 'board');
+mkdirSync(boardDir, { recursive: true });
+writeFileSync(
+  join(boardDir, '950-legacy-empty.md'),
+  [
+    '---',
+    'topic: legacy-empty',
+    'kind: notice',
+    'from: root',
+    'created_at: 2026-01-01T00:00:00.000Z',
+    'expires_at: 2999-01-01T00:00:00.000Z',
+    'tags: ',
+    'refs: ',
+    'events: board/950-legacy-empty.events.jsonl',
+    '---',
+    'fixture',
+    '',
+  ].join('\n'),
+);
+const legacyEntry = listBoard(repo).find((entry) => entry.topic === 'legacy-empty');
+assert.ok(legacyEntry, 'legacy board entry is loaded');
+assert.deepEqual(legacyEntry.refs, []);
+assert.deepEqual(legacyEntry.tags, []);
+
+step('board: legacy string refs do not crash close; notes use E_INVALID_INPUT');
+const closePlan = await planOne({
+  task_id: 'T-950',
+  title: 'board ref regression',
+  intent: 'prove an effective board entry with legacy string refs cannot crash close',
+  scope: { in: ['src/boardfix'], out: ['不改 README.md'] },
+  owned_paths: { write: ['src/boardfix'], read_only: ['README.md'] },
+  flow: 'fast',
+});
+const closeId = closePlan.created[0].task_id;
+const closeClaim = await claim(closeId, 'dev-board', 'sess-board');
+const badNote = await tools.get('brigade_update').execute(
+  { task_id: closeId, patch: { notes: [{ kind: 'decision' }] } },
+  closeClaim.exec,
+);
+assert.equal(badNote.code, 'E_INVALID_INPUT', JSON.stringify(badNote));
+assert.match(badNote.message, /one_line/);
+await call('brigade_update', { task_id: closeId, patch: { notes: [{ one_line: 'board ref fixture' }] } }, closeClaim.exec);
+const closeResult = await tools.get('brigade_close').execute({ task_id: closeId, summary: 'board ref fixture' }, closeClaim.exec);
+assert.notEqual(closeResult.code, 'E_INTERNAL', JSON.stringify(closeResult));
+assert.equal(closeResult.code, 'E_NO_NEW_CHANGES', JSON.stringify(closeResult));
+
+step('board: a freeze with refs is listed as an array and blocks its path');
+const freezeInfo = createBoardEntry(repo, {
+  board_kind: 'freeze',
+  from: 'root',
+  topic: 'legacy-freeze',
+  refs: ['src/legacy-freeze'],
+  tags: ['audit'],
+  body: 'freeze fixture',
+});
+const freezeEntry = listBoard(repo).find((entry) => entry.topic === 'legacy-freeze');
+assert.deepEqual(freezeEntry.refs, ['src/legacy-freeze']);
+assert.deepEqual(freezeEntry.tags, ['audit']);
+assert.equal(freezeFor(repo, 'src/legacy-freeze/file.js')?.seq, freezeInfo.seq);
+
+step('understanding: a Chinese paraphrase passes while a verbatim echo still fails');
+const zhIntent = 'prove Chinese boundary paraphrase is accepted while echo stays rejected';
+const zhPlan = await planOne({
+  task_id: 'T-960',
+  title: 'Chinese boundary paraphrase',
+  intent: zhIntent,
+  scope: { in: ['src/zh'], out: ['不改其它页面或能力镜像', '不改后端源码'] },
+  owned_paths: { write: ['src/zh'], read_only: ['README.md'] },
+  flow: 'fast',
+});
+const zhId = zhPlan.created[0].task_id;
+await approveAll();
+const zhReserve = await call('brigade_claim', { task_id: zhId, reserve_only: true, agent_target: 'dev-zh' }, root);
+const zhExec = child('sess-zh');
+const zhEcho = await tools.get('brigade_claim').execute(
+  {
+    task_id: zhId,
+    reserve_token: zhReserve.reserve_token,
+    understanding: {
+      goal: zhIntent,
+      not_do: '不改其它页面或能力镜像；不改后端源码',
+      done: [{ id: 'AC-1', expect: 'exit 0' }],
+    },
+  },
+  zhExec,
+);
+assert.equal(zhEcho.code, 'E_UNDERSTANDING_AMBIGUOUS', JSON.stringify(zhEcho));
+const zhClaim = await call(
+  'brigade_claim',
+  {
+    task_id: zhId,
+    reserve_token: zhReserve.reserve_token,
+    understanding: {
+      goal: '把中文边界检查修好并验证它能识别同义表达',
+      not_do: '不改后端/其它页面/能力镜像；不写范围外文件；不在主树 commit',
+      done: [{ id: 'AC-1', expect: 'exit 0' }],
+    },
+  },
+  zhExec,
+);
+assert.equal(loadRegistry(repo).get(zhId).status, 'doing');
+assert.ok(zhClaim.node?.task_id === zhId || zhClaim.task_id === zhId, 'claim returns the bound node');
+
+step('claim: a legacy worktree on another branch is refused at reserve and bind');
+const legacyPlan = await planOne({
+  task_id: 'T-970',
+  title: 'legacy worktree branch collision',
+  intent: 'prove a stale .worktrees/<slug> from the cowork era is never reused across branches',
+  scope: { in: ['src/collision'], out: ['不改 README.md'] },
+  owned_paths: { write: ['src/collision'], read_only: ['README.md'] },
+  agent_target: 'dev-t-001',
+});
+const legacyId = legacyPlan.created[0].task_id;
+await approveAll();
+const legacyWt = join(repo, '.worktrees', 'dev-t-001');
+const legacyBranch = 'cowork/agent/dev-t-001';
+git('worktree', 'add', '-b', legacyBranch, legacyWt, 'HEAD');
+git('-C', legacyWt, 'sparse-checkout', 'set', '--no-cone', '/*', '!/cowork/');
+const legacyReserveBlocked = await tools.get('brigade_claim').execute(
+  { task_id: legacyId, reserve_only: true, agent_target: 'dev-t-001' },
+  root,
+);
+assert.equal(legacyReserveBlocked.code, 'E_WORKTREE_BRANCH_MISMATCH', JSON.stringify(legacyReserveBlocked));
+assert.match(legacyReserveBlocked.message, /cowork\/agent\/dev-t-001/);
+assert.match(legacyReserveBlocked.message, /brigade\/agent\/dev-t-001/);
+git('worktree', 'remove', '--force', legacyWt);
+git('branch', '-D', legacyBranch);
+
+const legacyReserve = await call(
+  'brigade_claim',
+  { task_id: legacyId, reserve_only: true, agent_target: 'dev-t-001' },
+  root,
+);
+assert.equal(legacyReserve.isolation.branch, 'brigade/agent/dev-t-001');
+git('worktree', 'add', '-b', legacyBranch, legacyWt, 'HEAD');
+const legacyExec = child('sess-legacy-collision');
+const legacyBindArgs = {
+  task_id: legacyId,
+  reserve_token: legacyReserve.reserve_token,
+  understanding: {
+    goal: 'complete the legacy worktree collision claim without crossing the boundary',
+    not_do: '不动 README.md 与只读区域',
+    done: [{ id: 'AC-1', expect: 'exit 0' }],
+  },
+};
+const legacyBindBlocked = await tools.get('brigade_claim').execute(legacyBindArgs, legacyExec);
+assert.equal(legacyBindBlocked.code, 'E_WORKTREE_BRANCH_MISMATCH', JSON.stringify(legacyBindBlocked));
+assert.equal(git('-C', legacyWt, 'branch', '--show-current'), legacyBranch, 'the stale checkout is untouched');
+assert.equal(loadRegistry(repo).get(legacyId).status, 'ready', 'a refused bind does not claim the node');
+git('worktree', 'remove', '--force', legacyWt);
+git('branch', '-D', legacyBranch);
+const legacyClaim = await call('brigade_claim', legacyBindArgs, legacyExec);
+assert.equal(legacyClaim.task_id, legacyId);
+assert.equal(loadRegistry(repo).get(legacyId).status, 'doing');
+assert.equal(
+  git('-C', join(repo, '.worktrees', 'dev-t-001'), 'branch', '--show-current'),
+  'brigade/agent/dev-t-001',
+  'after cleanup, the claim creates the worktree on its recorded branch',
 );
 
 console.log(`\nHARDENING OK — ${steps.length} phases; repo ${repo}`);

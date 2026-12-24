@@ -9,7 +9,7 @@
 | `name` | `dsh-brigade` | 包名保持与插件标识一致；发布前需确认 npm registry 上该名称未被占用，否则改用 scope（如 `@<org>/dsh-brigade`）。 |
 | `version` | `0.13.0`（未改动） | 元数据补齐不构成功能变更，版本号由发布流程统一决定，本节点不擅自升版。 |
 | `license` | `MIT` | 仓库已存在 `packages/dsh-brigade/LICENSE`（MIT License，Copyright (c) 2026 dsh-brigade contributors），与 `package.json` 声明一致；npm 页面会展示该许可证。 |
-| `repository` | `{type:"git", url:"git+https://github.com/ganglier/dsh-brigade.git"}` | 让 npm 页面出现「Repository」链接，也便于 `npm repo dsh-brigade` 直达源码。**当前 URL 为占位值**，发布前必须替换为真实仓库地址。 |
+| `repository` | `{type:"git", url:"git+https://github.com/ganglier/dsh-brigade.git"}` | 让 npm 页面出现「Repository」链接，也便于 `npm repo dsh-brigade` 直达源码。已确认为真实仓库地址（2026-12-24）。 |
 | `bugs` | `https://github.com/ganglier/dsh-brigade/issues` | 指向 issue 追踪页，用户反馈有明确入口；必须与 `repository` 的真实地址保持一致，否则会出现死链。 |
 | `homepage` | `https://github.com/ganglier/dsh-brigade#readme` | npm 页面「Homepage」链接；指向 README 而非裸仓库首页，使用者打开即可看到安装与安全说明。 |
 | `keywords` | `dsh`、`dsh-plugin`、`deepseek-harness`、`plugin`、`multi-agent`、`orchestration`、`brigade`、`agent-worktree`、`git-worktree` | npm 搜索依赖关键词：`dsh` / `deepseek-harness` 定位宿主生态，`multi-agent` / `orchestration` 描述能力，`brigade` / `git-worktree` 描述实现形态，覆盖宿主名、能力与机制三个检索面。 |
@@ -23,8 +23,8 @@
 
 ## 发布前待办（必须由人确认）
 
-1. **确认 GitHub 仓库地址**：`repository`、`bugs`、`homepage` 三处当前统一使用 `github.com/ganglier/dsh-brigade` 占位，发布前替换为真实 owner/repo，并保证三者前缀一致。
-2. **确认 npm 包名占用**：执行 `npm view dsh-brigade` 确认名称空闲；若已被占用，改用带 scope 的包名并同步修改 README 中的 `dsh plugin add` 命令。
+1. **确认 GitHub 仓库地址**：`repository`、`bugs`、`homepage` 三处已统一为 `github.com/ganglier/dsh-brigade` 并确认（2026-12-24）。
+2. **确认 npm 包名占用**：2026-12-24 查 `registry.npmjs.org/dsh-brigade` 为 404，名称空闲；当前未发布 npm，插件市场收录按 GitHub 源码安装。
 3. **确认 LICENSE 文件随包发布**：`files` 已包含 `LICENSE`，发布前用 `npm pack --dry-run` 核对清单，确保 MIT 全文进入 tarball。
 4. **核对 engines 与宿主要求**：确认 DSH 宿主实际支持的 Node 下限与 `>=22` 一致，避免安装被 engines 拦截。
 5. **处理已跟踪的 brigade 目录**：`brigade/` 下的注册表文件当前仍被 Git 跟踪，新增忽略规则只影响未跟踪文件；若决定完全不发布协调状态，需另行 `git rm -r --cached brigade/`，该操作涉及历史索引变更，交由人决定。

@@ -7,6 +7,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brigadeError, nowIso, readJson, stableStringify, writeJsonAtomic, sha1, localDay } from './util.js';
+import { branchDocs, branchSlug } from './handoff.js';
 
 /** Directory map for one canonical repository. */
 export function brigadePaths(mainRoot) {
@@ -78,6 +79,15 @@ export function defaultPolicy() {
 
 export function loadPolicy(mainRoot) {
   return readJson(brigadePaths(mainRoot).policy, defaultPolicy());
+}
+
+/** Persist repository policy (tier, providers, automation lease). */
+export function savePolicy(mainRoot, policy) {
+  const paths = brigadePaths(mainRoot);
+  mkdirSync(paths.root, { recursive: true });
+  const next = { ...policy, updated_at: nowIso() };
+  writeJsonAtomic(paths.policy, next);
+  return next;
 }
 
 /** Read one registry file. */
@@ -280,6 +290,21 @@ export function isOccupying(node, now = Date.now()) {
   return false;
 }
 
+/**
+ * Executable steps of a running brigade workflow. Containers are rollups only;
+ * a workflow whose steps are all done must stop affecting the repository.
+ */
+export function activeWorkflowFor(nodes, facts) {
+  const active = [...nodes.values()].filter(
+    (node) => node.kind === 'step' && !['done', 'abandoned'].includes(node.status),
+  );
+  const key = facts.isRoot ? facts.sessionId : facts.parentSession;
+  return {
+    active: active.length > 0,
+    steps: active.filter((node) => !node.root_session_id || (key && node.root_session_id === key)),
+  };
+}
+
 /** Nodes whose write domains overlap the given paths. */
 export function overlappingNodes(nodes, paths, options = {}) {
   const exclude = new Set(options.exclude ?? []);
@@ -385,17 +410,21 @@ const byOrder = (a, b) => Number(a.order ?? 0) - Number(b.order ?? 0) || a.task_
 /** Render `_memory.md` for a branch (≤60 lines, from registry + notes + evidence). */
 export function renderMemory(mainRoot, node, evidence = [], diffStat = []) {
   const paths = brigadePaths(mainRoot);
-  const slug = node.isolation?.agent_slug ?? node.isolation?.agent?.replace(/[^a-z0-9]+/gi, '-').toLowerCase() ?? 'branch';
+  const slug = branchSlug(node);
   const dir = join(paths.branches, slug);
   mkdirSync(join(dir, 'docs'), { recursive: true });
   mkdirSync(join(dir, 'evidence'), { recursive: true });
   const notes = (node.notes ?? []).filter((note) => note.kind !== 'revoked');
+  const docs = branchDocs(mainRoot, node);
   const lines = [
     `# 分支简报：${node.task_id} · ${node.title ?? ''}`,
     '',
     '## 目标与边界',
     `- 做什么：${node.intent ?? ''}`,
     `- 不做什么：${(node.scope?.out ?? []).join('；') || '（未声明）'}`,
+    '',
+    '## 最后交接',
+    ...(node.last_summary ? [`- ${String(node.last_summary).replace(/\s+/g, ' ').trim().slice(0, 300)}`] : ['- 尚无']),
     '',
     '## 独占写域（与注册表一致，冲突以注册表为准）',
     ...(node.owned_paths?.write ?? []).map((path) => `- ${path}`),
@@ -409,21 +438,24 @@ export function renderMemory(mainRoot, node, evidence = [], diffStat = []) {
     '## 验收',
     ...(node.accept ?? []).map((ac) => `- ${ac.id}: \`${ac.cmd}\` → ${ac.expect}`),
     '',
-    '## 证据（最近 6 条）',
-    ...evidence.slice(-6).map((ev) => `- ${ev.ac} ${ev.phase} exit=${ev.exit} commit=${String(ev.commit ?? '').slice(0, 8)}`),
+    '## 决策与坑（最近 8 条）',
+    ...notes.slice(-8).map((note) => `- [${note.kind}] ${note.one_line}`),
+    ...(notes.length === 0 ? ['- 无'] : []),
+    '',
+    '## 分支文档（读取而非复制）',
+    ...(docs.length > 0 ? docs.slice(-4).map((doc) => `- ${doc}`) : ['- 无']),
+    '',
+    '## 证据（最近 4 条）',
+    ...evidence.slice(-4).map((ev) => `- ${ev.ac} ${ev.phase} exit=${ev.exit} commit=${String(ev.commit ?? '').slice(0, 8)}`),
     ...(evidence.length === 0 ? ['- 尚无'] : []),
     '',
     '## 对外影响',
-    ...(node.impacts ?? []).slice(-3).map((impact) => `- ${impact.predicted_change ?? ''}`),
-    ...(node.assessments ?? []).slice(-3).map((assessment) => `- assess ${assessment.id}: ${assessment.predicted_change ?? ''}`),
+    ...(node.impacts ?? []).slice(-2).map((impact) => `- ${impact.predicted_change ?? ''}`),
+    ...(node.assessments ?? []).slice(-2).map((assessment) => `- assess ${assessment.id}: ${assessment.predicted_change ?? ''}`),
     ...((node.impacts ?? []).length === 0 && (node.assessments ?? []).length === 0 ? ['- 无'] : []),
     '',
-    '## 决策与坑',
-    ...notes.slice(-12).map((note) => `- [${note.kind}] ${note.one_line}`),
-    ...(notes.length === 0 ? ['- 无'] : []),
-    '',
     '## diff 统计',
-    ...(diffStat.length > 0 ? diffStat.slice(0, 10).map((file) => `- ${file}`) : ['- 无']),
+    ...(diffStat.length > 0 ? diffStat.slice(0, 6).map((file) => `- ${file}`) : ['- 无']),
     '',
   ];
   const clipped = lines.slice(0, 60);

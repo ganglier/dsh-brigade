@@ -142,6 +142,8 @@ await expectError(
 step('plan: a directory prefix with four existing files is rejected');
 mkdirSync(join(repo, 'src', 'wide'), { recursive: true });
 for (const name of ['a', 'b', 'c', 'd']) writeFileSync(join(repo, 'src', 'wide', `${name}.py`), `# ${name}\n`);
+git('add', '-A');
+git('commit', '-m', 'wide fixture');
 await expectError(
   'brigade_plan',
   {
@@ -270,6 +272,8 @@ assert.ok(assess1.broadcast);
 
 step('receipts: the same receipt is refused after the contract file changes');
 writeFileSync(join(repo, 'docs', 'contracts', 'auth.md'), '# auth contract v4\n');
+git('add', '-A');
+git('commit', '-m', 'auth contract v4');
 await expectError(
   'brigade_post',
   { kind: 'assess', paths: ['src/shared/proto.js'], predicted_change: 'second attempt with a stale receipt', receipts: [firstReceipt.id] },

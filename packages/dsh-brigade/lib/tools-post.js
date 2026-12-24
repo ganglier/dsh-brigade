@@ -5,12 +5,14 @@
  * affected set is host-computed; the model supplies at most one sentence.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { agentSlug, clip, fail, isWithin, localDay, normalizeRel, nowIso, sha1 } from './util.js';
 import { loadRegistry, saveNode, appendRootLog, brigadePaths } from './store.js';
 import {
+  ackInbox,
   createBoardEntry,
   computeAffected,
+  listInbox,
   receiptsCover,
   resolveBoardEntry,
   writeBroadcast,
@@ -23,19 +25,19 @@ import { postReview } from './reviews.js';
 
 const output = {
   schema: { type: 'object', additionalProperties: true },
-  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 };
 
 export function postTools({ resolveMainRoot }) {
   const post = {
     name: 'brigade_post',
     description:
-      'Shared state: assess (pre-write), impact, notice, board (notice/freeze/resolve), grant_request, planner_edit, doc (≤80 lines). The host writes broadcasts and inboxes.',
+      'Shared state: notice, request (needs ack), ack, assess, impact, board (notice/freeze/resolve), grant_request, planner_edit, doc (≤80 lines).',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        kind: { type: 'string', enum: ['assess', 'impact', 'notice', 'board', 'grant_request', 'planner_edit', 'doc', 'review'] },
+        kind: { type: 'string', enum: ['assess', 'impact', 'notice', 'request', 'ack', 'board', 'grant_request', 'planner_edit', 'doc', 'review'] },
         paths: { type: 'array', items: { type: 'string' } },
         predicted_change: { type: 'string', description: 'One sentence: what changes for others' },
         target_task: { type: 'string', description: 'review: the task this verdict governs' },
@@ -65,7 +67,8 @@ export function postTools({ resolveMainRoot }) {
           },
         },
         receipts: { type: 'array', items: { type: 'string' }, description: 'tree_receipt ids covering read_only/contracts' },
-        to: { type: 'string', description: 'Recipient agent id (notice)' },
+        to: { type: 'string', description: 'Recipient task_id or agent id (notice/request)' },
+        inbox: { type: 'string', description: 'ack: inbox rel path from brigade_query unread' },
         reason: { type: 'string' },
         ttl: { type: 'number', description: 'Hours (notice default 72; grant expiry)' },
         title: { type: 'string' },
@@ -87,8 +90,14 @@ export function postTools({ resolveMainRoot }) {
         const nodes = loadRegistry(mainRoot);
         const { node } = boundNode(exec);
         const taskId = node?.task_id ?? 'root';
-        const agent = node?.isolation?.agent ?? 'root';
+        const agent = node?.isolation?.agent ?? (session.isRoot ? 'root' : session.id);
         const kind = args.kind;
+        const resolveRecipient = (to) => {
+          const target = nodes.get(String(to));
+          if (!target) return String(to);
+          if (!target.isolation?.agent) fail('E_NOT_CLAIMED', `node ${to} is not bound to an agent`, 'Wait until it is claimed, or use the agent id.');
+          return target.isolation.agent;
+        };
         if (kind === 'assess') {
           const paths = (args.paths ?? []).map(normalizeRel).filter(Boolean);
           if (paths.length === 0) fail('E_INVALID_PATH', 'assess needs paths', 'Name the sensitive paths you are about to write.');
@@ -155,16 +164,42 @@ export function postTools({ resolveMainRoot }) {
           refreshed(mainRoot);
           return { impact_id: impact.id, broadcast: record.id, affected: computed };
         }
-        if (kind === 'notice') {
-          if (!args.to) fail('E_INVALID_INPUT', 'notice needs a recipient (to)', 'Use board for "someone should know", inbox for one named agent.');
-          const written = writeInbox(mainRoot, {
-            from: agent,
-            to: args.to,
-            task_id: taskId,
-            kind: 'notice',
-            body: args.body ?? args.predicted_change ?? '',
-          });
-          return { inbox: written.rel, to: args.to };
+        if (kind === 'notice' || kind === 'request') {
+          if (!args.to) fail('E_INVALID_INPUT', `${kind} needs a recipient (to)`, 'Use a task_id or agent id; board is for "someone should know".');
+          const target = resolveRecipient(args.to);
+          if (target === agent) fail('E_INVALID_INPUT', `${kind} to yourself is noise`, 'Message another node; record your own state with brigade_update notes.');
+          const message = args.body ?? args.predicted_change ?? '';
+          if (kind === 'request' && String(message).trim() === '') {
+            fail('E_AC_UNDECIDABLE', 'request needs a one-line body', 'Say what you need answered; notices may be context only.');
+          }
+          let written;
+          try {
+            written = writeInbox(mainRoot, {
+              from: agent,
+              to: target,
+              task_id: taskId,
+              kind,
+              body: message,
+            });
+          } catch (error) {
+            if (error?.code !== 'E_WAIT_CYCLE') throw error;
+            fail('E_WAIT_CYCLE', error.message, 'Both sides are waiting on each other; a human resolves the deadlock, then ack or re-plan.');
+          }
+          return {
+            inbox: written.rel,
+            to: target,
+            kind,
+            ...(kind === 'request' ? { next: 'The recipient must brigade_post({kind:"ack", inbox}) before it can close.' } : {}),
+          };
+        }
+        if (kind === 'ack') {
+          if (!args.inbox) fail('E_INVALID_INPUT', 'ack needs inbox', 'Use the rel path from brigade_query({view:"unread"}) or the injection line.');
+          const entries = listInbox(mainRoot, agent, { unackedOnly: false });
+          const entry = entries.find((item) => item.rel === args.inbox || item.file === args.inbox);
+          if (!entry) fail('E_NOT_FOUND', `inbox ${args.inbox} is not in ${agent}'s inbox`, 'Read brigade_query({view:"unread", compact:false}) for valid rel paths.');
+          if (entry.acked) return { acked: entry.rel, by: agent, already: true };
+          ackInbox(entry, agent, 'ack', args.reason ?? '');
+          return { acked: entry.rel, by: agent, next: 'request cleared; close can proceed' };
         }
         if (kind === 'board') {
           if (args.action === 'resolve') {
@@ -245,7 +280,7 @@ export function postTools({ resolveMainRoot }) {
           const file = join(dir, `${title}-${Date.now().toString(36)}.md`);
           const lines = String(args.body ?? '').split(/\r?\n/).slice(0, 80);
           writeFileSync(file, `# ${args.title ?? title}\n\n${lines.join('\n')}\n`);
-          return { doc: file.replace(/\\/g, '/'), lines: lines.length };
+          return { doc: relative(mainRoot, file).replace(/\\/g, '/'), lines: lines.length };
         }
         if (kind === 'review') {
           const target = String(args.target_task ?? '');
@@ -276,7 +311,7 @@ export function postTools({ resolveMainRoot }) {
               : `${target} rework veto cleared (${record.id}).`,
           };
         }
-        fail('E_INVALID_INPUT', `unknown kind "${kind}"`, 'Use assess/impact/notice/board/grant_request/planner_edit/doc/review.');
+        fail('E_INVALID_INPUT', `unknown kind "${kind}"`, 'Use assess/impact/notice/request/ack/board/grant_request/planner_edit/doc/review.');
       }, { label: 'brigade_post' })(args, exec);
     },
   };

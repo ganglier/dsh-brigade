@@ -1,6 +1,6 @@
 # dsh-brigade 快速安装指南
 
-适用于 **dsh-brigade 0.15.2**。本包是 DeepSeek Harness（下称 DSH）的协作插件：一个主控会话拆计划，subagent 在各自 git worktree 里实现，证据通过后由 `brigade_merge` 发布到主线。
+适用于 **dsh-brigade 0.19.0**。本包是 DeepSeek Harness（下称 DSH）的协作插件：一个主控会话拆计划，subagent 在各自 git worktree 里实现，证据通过后由 `brigade_merge` 发布到主线。
 
 ## 0. 前置条件
 
@@ -15,7 +15,7 @@
 
 ```bash
 # Linux / macOS / Windows PowerShell 7（自带 tar）
-tar -xzf dsh-brigade-0.15.2.tgz
+tar -xzf dsh-brigade-0.19.0.tgz
 # 得到 package/，例如：
 #   package/lib/  package/test/  package/cordis.patch.yml  package/package.json  ...
 ```
@@ -62,7 +62,7 @@ DSH profile 由 **pnpm** 管理（目录里有 `pnpm-lock.yaml`），不要用 n
 ### 方式 B：直接从 tgz 安装（适合干净迁移）
 
 ```bash
-pnpm add -D D:\path\to\dsh-brigade-0.15.2.tgz
+pnpm add -D D:\path\to\dsh-brigade-0.19.0.tgz
 ```
 
 再把 `"dsh-brigade"` 加入 `dsh.profile.bundles`（同上）。
@@ -98,7 +98,7 @@ git commit -m "baseline"
 
 ```bash
 cd package
-npm test            # 9 个套件；全部 EXIT=0 即通过
+npm test            # 11 个套件；全部 EXIT=0 即通过
 # 或逐个跑：
 node test/smoke.mjs
 node test/ui.mjs
@@ -114,7 +114,7 @@ node test/ui.mjs
 | 工具列表没有 brigade_* | profile 的 `bundles` 未加、或宿主未重启 |
 | 启动时报插件错误 | 确认解压完整（`package/lib/client.js`、`package/cordis.patch.yml` 存在）且 Node ≥ 22 |
 | 工具在项目里消失 | 当前目录不是 git 仓库；先 `git init` + 首次提交 |
-| Windows 下写入意外被拒 | 使用 0.15.2 或更新版本（修复了正斜杠路径被误判为符号链接越界的问题） |
+| Windows 下写入意外被拒 | 使用 0.18.0 及以上（0.18.0 已修复正斜杠路径被误判为符号链接越界的问题） |
 
 ## 6. 卸载
 

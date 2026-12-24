@@ -2,11 +2,19 @@
 
 DSH 多 agent 协作插件。
 
+## 安装
+
+```bash
+dsh plugin --profile <profile> add github:ganglier/dsh-brigade#path:/packages/dsh-brigade
+```
+
+详细步骤见 [packages/dsh-brigade/INSTALL.md](packages/dsh-brigade/INSTALL.md)。
+
 ## 任务开始前
 
 - `brigade_plan`：拆节点；每节点声明写域（`owned_paths.write`）、验收（命令 + 期望退出码）、依赖。
 - 写域决定越界拦截与否，验收决定收口通过与否。
-- 批准只由人做：`/brigade approve T-001` 或 `--all`。批准 24h 过期；计划关键字段改变自动作废。
+- 批准由人给：`/brigade approve T-001` 或 `--all`，或用 `/brigade automate on --hours N` 授权限时自动审批租约。批准 24h 过期；计划关键字段改变自动作废。
 - 批准后才能认领：独立工作树 + 分支，主树只读，agent 之间不互相覆盖。
 - 不适合：单文件小改、一次性脚本——流程比手改慢。
 
@@ -30,14 +38,14 @@ DSH 多 agent 协作插件。
 
 ## 适用与边界
 
-- 适合跨模块/并行任务；发布权留在人手里。
+- 适合跨模块/并行任务；发布权默认由人掌握（`/brigade automate --merge` 可授权限时自动发布）。
 - 写域是启发式：按工具名/路径/shell 命令判断；`node -e`、`python -c` 内部写文件拦不住。
 - 单机独占锁：两个 DSH 进程操作同一仓库直接拒绝，不排队。
 - 面板批准默认关；打开后仅本机回环 + 同源 + 进程内令牌。
-- 规格预留未实现：自动降档、多底座冲突（`E_PROVIDER_CONFLICT`）。
+- 未实现的设计项：自动降档、多底座冲突（`E_PROVIDER_CONFLICT`）；其余边界见 `packages/dsh-brigade/IMPLEMENTATION.md` §8。
 
 ## 开发
 
-- 测试：`npm --prefix packages/dsh-brigade test`（9 个套件）。
-- 实现以 `packages/dsh-brigade/IMPLEMENTATION.md` 为准；`docs/v3-*.md` 是旧设计，差异见 `docs/audit/design-vs-impl.md`。
+- 测试：`npm --prefix packages/dsh-brigade test`（11 个套件）。
+- 实现以 `packages/dsh-brigade/IMPLEMENTATION.md` 和代码为准；历史设计稿、审计报告与旧打包产物已移入 `historyresource/`（见 [historyresource/README.md](historyresource/README.md)），不参与当前实现与测试，默认不需要读取。
 - 许可 MIT；贡献与安全问题见 [CONTRIBUTING.md](CONTRIBUTING.md)、[SECURITY.md](SECURITY.md)。

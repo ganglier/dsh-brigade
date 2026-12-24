@@ -72,6 +72,7 @@ import {
   wrap,
 } from './toolkit.js';
 import { assessmentCovers, bindingOf, sensitivityOf } from './guard.js';
+import { loadAutomation } from './automation.js';
 import { ignoredDeliverables, syncAfterPublish } from './ignored.js';
 import { protocolFull } from './inject.js';
 import { renderPanel } from './panel.js';
@@ -101,7 +102,7 @@ import {
 
 const output = {
   schema: { type: 'object', additionalProperties: true },
-  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 };
 
 const worktreeOf = (mainRoot, node) => join(mainRoot, node.isolation?.path ?? '');
@@ -186,13 +187,45 @@ function publicNode(node) {
   };
 }
 
+/** Compact node view: the task definition and state, without the history tables.
+ *  `compact:false` on brigade_query returns the full publicNode plus branch memory. */
+function compactNode(node) {
+  return {
+    task_id: node.task_id,
+    parent_id: node.parent_id,
+    tree_path: node.tree_path,
+    title: node.title,
+    intent: node.intent,
+    scope: node.scope,
+    status: node.status,
+    kind: node.kind,
+    level: node.level,
+    flow: node.flow,
+    owned_paths: node.owned_paths,
+    depends_on: node.depends_on,
+    serial_after: node.serial_after,
+    contracts: node.contracts,
+    accept: node.accept,
+    approval: node.approval,
+    isolation: node.isolation,
+    node_base: node.node_base,
+    node_head: node.node_head,
+    assigned_agent: node.assigned_agent
+      ? { ...node.assigned_agent, reserve_token: node.assigned_agent.reserve_token ? '(redacted)' : null }
+      : null,
+    merge: node.merge,
+    board_refs: node.board_refs,
+    rev: node.rev,
+  };
+}
+
 export function workTools({ resolveMainRoot, config }) {
   const timeoutMs = config?.acTimeoutMs ?? 300_000;
 
   const query = {
     name: 'brigade_query',
     description:
-      'Read-only views: tree, node, reuse, unread, root, providers, panel (status), help (full protocol). Receipts go to brigade/.derived/.',
+      'Read-only views: tree, node, reuse, unread, root, providers, panel (status), help (full protocol). tree/node are compact by default; receipts go to brigade/.derived/.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -200,8 +233,9 @@ export function workTools({ resolveMainRoot, config }) {
         view: { type: 'string', enum: ['tree', 'node', 'reuse', 'unread', 'root', 'providers', 'panel', 'help'] },
         task_id: { type: 'string' },
         paths: { type: 'array', items: { type: 'string' }, description: 'For view=reuse without a node' },
+        compact: { type: 'boolean', description: 'Compact tree/node/unread (default true); false returns full node/memory/inbox bodies' },
         receipt: { type: 'boolean', description: 'File a tree_receipt for the returned content' },
-        limit: { type: 'number' },
+        limit: { type: 'number', description: 'Max rows for unread/root (unread default 5, max 20)' },
       },
       required: ['view'],
     },
@@ -213,6 +247,7 @@ export function workTools({ resolveMainRoot, config }) {
         const session = sessionOf(exec);
         const nodes = loadRegistry(mainRoot);
         const view = args.view;
+        const compact = args.compact !== false;
         if (view === 'tree') {
           const rows = [...nodes.values()].sort((a, b) => a.task_id.localeCompare(b.task_id));
           const counts = {};
@@ -225,7 +260,7 @@ export function workTools({ resolveMainRoot, config }) {
               status: node.status,
               kind: node.kind,
               flow: node.flow,
-              write: node.owned_paths?.write ?? [],
+              ...(compact ? {} : { write: node.owned_paths?.write ?? [] }),
             })),
             board: listBoard(mainRoot)
               .filter((entry) => entry.effective)
@@ -236,16 +271,21 @@ export function workTools({ resolveMainRoot, config }) {
         if (view === 'node') {
           const node = nodes.get(String(args.task_id ?? ''));
           if (!node) fail('E_PARENT_MISSING', `node ${args.task_id} is not registered`, 'brigade_query({view:"tree"}) to list ids.');
-          const slug = node.isolation?.agent_slug;
-          let memory = '';
-          if (slug) {
-            try {
-              memory = readFileSync(join(mainRoot, 'brigade', 'branches', slug, '_memory.md'), 'utf8');
-            } catch {
-              memory = '';
+          let value;
+          if (compact) {
+            value = { node: compactNode(node) };
+          } else {
+            const slug = node.isolation?.agent_slug;
+            let memory = '';
+            if (slug) {
+              try {
+                memory = readFileSync(join(mainRoot, 'brigade', 'branches', slug, '_memory.md'), 'utf8');
+              } catch {
+                memory = '';
+              }
             }
+            value = { node: publicNode(node), memory };
           }
-          const value = { node: publicNode(node), memory };
           if (args.receipt) {
             const paths = [...(node.owned_paths?.read_only ?? []), ...(node.contracts ?? []).map((c) => c.path), ...(node.owned_paths?.write ?? [])].filter(Boolean);
             value.tree_receipt = fileReceipt(mainRoot, session, node.task_id, paths);
@@ -266,27 +306,54 @@ export function workTools({ resolveMainRoot, config }) {
         if (view === 'unread') {
           const bound = bindingOf(nodes, session.id);
           const agentId = bound?.isolation?.agent ?? (session.isRoot ? 'root' : session.id);
-          const inbox = listInbox(mainRoot, agentId, { unackedOnly: true });
-          const broadcasts = listBroadcasts(mainRoot).filter((entry) =>
+          const wanted = Math.max(1, Math.min(20, Number.isFinite(Number(args.limit)) && Number(args.limit) > 0 ? Math.floor(Number(args.limit)) : 5));
+          const inboxAll = listInbox(mainRoot, agentId, { unackedOnly: true });
+          const broadcastAll = listBroadcasts(mainRoot).filter((entry) =>
             (entry.affected ?? []).some((affected) => affected.task_id === bound?.task_id),
           );
-          // Full entries are a `read` receipt, never merely `presented`.
+          const boardAll = listBoard(mainRoot).filter((entry) => entry.effective);
+          const inbox = inboxAll.slice(0, wanted);
+          const broadcasts = broadcastAll.slice(-wanted);
+          const board = boardAll.slice(-wanted);
+          // Returned entries are a `read` receipt, never merely `presented`.
           if (bound) {
-            for (const entry of broadcasts.slice(-10)) {
+            for (const entry of broadcasts) {
               appendReceipt(mainRoot, entry.id, { task_id: bound.task_id, state: 'read', ref: session.id });
             }
           }
+          const body = (entry) => (compact ? String(entry.body ?? '').slice(0, 600) : String(entry.body ?? ''));
           return {
             agent: agentId,
+            limit: wanted,
+            remaining: {
+              inbox: Math.max(0, inboxAll.length - inbox.length),
+              broadcasts: Math.max(0, broadcastAll.length - broadcasts.length),
+              board: Math.max(0, boardAll.length - board.length),
+            },
             inbox: inbox.map((entry) => ({
+              rel: entry.rel,
               file: entry.file,
               acked: entry.acked,
               from: entry.data.from,
               task_id: entry.data.task_id,
               kind: entry.data.kind,
-              body: entry.body,
+              body: body(entry),
             })),
-            broadcasts,
+            broadcasts: broadcasts.map((entry) => compact
+              ? {
+                  id: entry.id,
+                  from: entry.origin_task,
+                  change: String(entry.predicted_change ?? '').slice(0, 240),
+                  paths: (entry.paths ?? []).slice(0, 3),
+                }
+              : entry),
+            board: board.map((entry) => ({
+              seq: entry.seq,
+              topic: entry.topic,
+              kind: entry.kind,
+              from: entry.from,
+              ...(compact ? { body: String(entry.body ?? '').slice(0, 240) } : { body: entry.body ?? '' }),
+            })),
           };
         }
         if (view === 'root') {
@@ -353,7 +420,14 @@ export function workTools({ resolveMainRoot, config }) {
             depends_on: { type: 'array', items: { type: 'string' } },
             contracts: { type: 'array', items: { type: 'object', additionalProperties: true } },
             memory_scope: { type: 'object', additionalProperties: true },
-            notes: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            notes: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: true,
+                description: 'Each note needs one_line (the decision, trap, or rejected route); kind: decision|trap|rejected|revoked.',
+              },
+            },
             board_refs: { type: 'array', items: { type: 'string' } },
             board_none_reason: { type: 'string', description: 'Why no effective board entry applies; required instead of refs by close' },
             status: { type: 'string', enum: ['blocked', 'ready', 'abandoned'] },
@@ -463,7 +537,7 @@ export function workTools({ resolveMainRoot, config }) {
           const ids = [];
           for (const other of nodes.values()) for (const note of other.notes ?? []) ids.push(note.id);
           for (const note of patch.notes) {
-            if (!note.one_line) fail('E_AC_UNDECIDABLE', 'a note needs one_line', 'One line: the decision, the trap, or the rejected route.');
+            if (!note.one_line) fail('E_INVALID_INPUT', 'a note needs one_line', 'One line: the decision, the trap, or the rejected route.');
             const kind = ['decision', 'trap', 'rejected', 'revoked'].includes(note.kind) ? note.kind : 'decision';
             const id = nextSeqId('N', ids);
             ids.push(id);
@@ -873,6 +947,7 @@ export function workTools({ resolveMainRoot, config }) {
         status: allPassed ? (node.flow === 'fast' ? 'doing' : 'merging') : 'doing',
         evidence: withEvidence,
         notes: markNotesVerified(node, allPassed),
+        last_summary: String(summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 300) || node.last_summary,
       });
       nodes.set(saved.task_id, saved);
       completeOperation(mainRoot, op, { failed: !allPassed });
@@ -956,16 +1031,26 @@ export function workTools({ resolveMainRoot, config }) {
 
   /** One publish attempt under the main barrier; a movable base is reported, not refused. */
   async function publishFastOnce(mainRoot, node, nodes) {
-    // A fast step publishes straight to main, so the human approval gates the
-    // publish itself, not only the claim — and it must still be current.
-    const approvalCode = approvalProblem(node, config.approvalTtlHours);
+    // A fast step publishes straight to main, so the approval gates the publish
+    // itself, not only the claim — and it must still be current.
+    const automation = loadAutomation(mainRoot);
+    const approvalCode = approvalProblem(node, config.approvalTtlHours, automation);
     if (approvalCode) {
       return {
         code: approvalCode,
-        message: `${node.task_id} cannot publish without a current human approval`,
-        fix: approvalCode === 'E_APPROVAL_STALE'
-          ? `A human re-runs /brigade approve ${node.task_id}; the earlier approval expired.`
-          : `A human runs /brigade approve ${node.task_id}.`,
+        message: `${node.task_id} cannot publish without a current approval`,
+        fix: approvalCode === 'E_AUTOMATION_DENIED' || approvalCode === 'E_AUTOMATION_EXPIRED'
+          ? `The automation lease is revoked or expired; a human runs /brigade automate on … or /brigade approve ${node.task_id}.`
+          : approvalCode === 'E_APPROVAL_STALE'
+            ? `A human re-runs /brigade approve ${node.task_id}; the earlier approval expired.`
+            : `A human runs /brigade approve ${node.task_id}.`,
+      };
+    }
+    if (node.approval?.by === 'delegate' && automation?.allow_merge !== true) {
+      return {
+        code: 'E_AUTOMATION_DENIED',
+        message: `${node.task_id} is inside the automation lease, but the lease does not allow merge (allow_merge=false)`,
+        fix: 'A human runs /brigade automate on … --merge, or /brigade approve the node.',
       };
     }
     const base = node.node_base;
@@ -1041,6 +1126,9 @@ export function workTools({ resolveMainRoot, config }) {
         assigned_agent: { ...node.assigned_agent, session_id: null, reserved_until: null },
       });
       nodes.set(published.task_id, published);
+      // Cascade before the metadata commit so a container that just became
+      // done is persisted in this commit, not left dirty in the registry.
+      cascadeContainerDone(mainRoot);
       // Metadata after the publish, so repeated reverify cannot move the base.
       commitPaths(mainRoot, ['brigade'], `[brigade] fast publish ${node.task_id}`);
       const worktree = worktreeOf(mainRoot, node);
@@ -1048,7 +1136,6 @@ export function workTools({ resolveMainRoot, config }) {
       if (node.isolation?.branch) gitRaw(mainRoot, ['branch', '-D', node.isolation.branch]);
       invalidateRepoContext();
       completeOperation(mainRoot, op);
-      cascadeContainerDone(mainRoot);
     } catch (error) {
       // Main already advanced to f. Do not report a bare failure: the caller would
       // retry and see a moved base. The durable intent finishes the metadata.

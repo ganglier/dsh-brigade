@@ -4,9 +4,9 @@
  * Every request carries the full JSON schema of every visible tool. The verbose
  * prose belongs in the repository documentation and the prompt section; the
  * model needs field names, enums and the one rule it cannot infer. Measured on
- * 0.14.0, the eight tools' parameters total 8,031 chars raw and 6,422 after this
- * pass (-20%); full definitions (name + description + parameters) go 10,520 to
- * 8,911 — pure per-request overhead, repeated even in workspaces where brigade
+ * 0.19.0, the eight tools' parameters total 8,707 chars raw and 6,974 after this
+ * pass (-19.9%); full definitions (name + description + parameters) go 10,687 to
+ * 8,954 — pure per-request overhead, repeated even in workspaces where brigade
  * cannot run.
  *
  * This keeps every field and constraint, and drops only descriptions the field

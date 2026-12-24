@@ -121,12 +121,12 @@ function finishFast(mainRoot, op, node) {
     merge: { commit: f, merged_at: nowIso(), flow: 'fast' },
     assigned_agent: { ...node.assigned_agent, session_id: null, reserved_until: null },
   });
+  cascadeContainerDone(mainRoot);
   commitPaths(mainRoot, ['brigade'], `[brigade] recovery: fast publish ${node.task_id}`);
   const worktree = node.isolation?.path ? join(mainRoot, node.isolation.path) : undefined;
   if (worktree && existsSync(worktree)) removeWorktree(mainRoot, worktree);
   if (node.isolation?.branch) gitRaw(mainRoot, ['branch', '-D', node.isolation.branch]);
   completeOperation(mainRoot, op);
-  cascadeContainerDone(mainRoot);
   return { op_id: op.op_id, kind: op.kind, action: 'marked done (identity + evidence + ancestry verified)', node: done.task_id };
 }
 
@@ -149,10 +149,10 @@ function finishMerge(mainRoot, op, nodes, p, { publishedBefore }) {
       assigned_agent: { ...node.assigned_agent, session_id: null, reserved_until: null },
     });
   }
+  cascadeContainerDone(mainRoot);
   commitPaths(mainRoot, ['brigade'], `[brigade] recovery: merge ${(op.nodes ?? []).join(', ')} → ${p.slice(0, 8)}`);
   cleanupIntegration(mainRoot, op);
   completeOperation(mainRoot, op);
-  cascadeContainerDone(mainRoot);
   return { op_id: op.op_id, kind: op.kind, action: publishedBefore ? 'published before crash; done/merge state re-applied' : 'prepared candidate fast-forwarded and done', nodes: op.nodes, P: p };
 }
 

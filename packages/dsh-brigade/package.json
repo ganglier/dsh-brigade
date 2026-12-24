@@ -1,7 +1,7 @@
 {
   "name": "dsh-brigade",
-  "version": "0.15.2",
-  "description": "brigade v3 for DeepSeek Harness: registry-driven multi-agent collaboration with agent worktrees, write-domain guard, evidence-backed close, integration-verified merge and three communication channels.",
+  "version": "0.19.0",
+  "description": "brigade for DeepSeek Harness: registry-driven multi-agent collaboration with agent worktrees, write-domain guard, evidence-backed close, integration-verified merge and three communication channels.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -37,7 +37,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node test/smoke.mjs && node test/faults.mjs && node test/protocol.mjs && node test/governance.mjs && node test/perf.mjs && node test/concurrency.mjs && node test/adoption.mjs && node test/hardening.mjs && node test/ui.mjs"
+    "test": "node test/smoke.mjs && node test/faults.mjs && node test/protocol.mjs && node test/governance.mjs && node test/perf.mjs && node test/concurrency.mjs && node test/automation.mjs && node test/adoption.mjs && node test/hardening.mjs && node test/handoff.mjs && node test/ui.mjs"
   },
   "dsh": {
     "client": {
@@ -57,8 +57,8 @@
     "catalog": {
       "category": "workflow",
       "summary": {
-        "zh": "按 docs/v3-*.md 规格实现的协作插件：注册表真源、agent 级 worktree 隔离、写域 guard、证据化收口、integration 候选验证后发布、board/inbox/broadcast 三通道。",
-        "en": "Collaboration plugin implementing the docs/v3-*.md spec: registry source of truth, agent-level worktree isolation, write-domain guard, evidence-backed close, integration-candidate merge, and board/inbox/broadcast channels."
+        "zh": "协作插件：注册表真源、agent 级 worktree 隔离、写域 guard、证据化收口、integration 候选验证后发布、board/inbox/broadcast 三通道。",
+        "en": "Collaboration plugin: registry source of truth, agent-level worktree isolation, write-domain guard, evidence-backed close, integration-candidate merge, and board/inbox/broadcast channels."
       },
       "capabilities": [
         "fs",

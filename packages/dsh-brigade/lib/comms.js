@@ -10,6 +10,16 @@ import { brigadePaths, isOccupying, loadRegistry, nodesAdjacent, nodesUsingContr
 
 const RECEIPT_STATES = new Set(['delivered', 'presented', 'read', 'resolved']);
 
+/** Board metadata lists historically round-tripped as bare comma strings. */
+function asList(value) {
+  if (Array.isArray(value)) return value.map((item) => String(item)).filter(Boolean);
+  if (typeof value !== 'string') return [];
+  return value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 /**
  * Content hash of the paths a receipt covers. A receipt is invalidated by the
  * CONTENT it was taken at, not by the registry `rev` (v3.3 Q2).
@@ -218,7 +228,7 @@ export function listInbox(mainRoot, agentId, { unackedOnly = true } = {}) {
       const acked = existsSync(ackFile);
       if (unackedOnly && acked) continue;
       const doc = parseMarkdownDoc(file);
-      result.push({ file, ackFile, acked, ...doc });
+      result.push({ file, rel: `brigade/inbox/${dirName}/${name}`, ackFile, acked, ...doc });
     }
   }
   return result.sort((a, b) => String(a.data.created_at).localeCompare(String(b.data.created_at)));
@@ -307,8 +317,8 @@ export function createBoardEntry(mainRoot, input) {
     `from: ${input.from}`,
     `created_at: ${nowIso()}`,
     expires ? `expires_at: ${expires}` : undefined,
-    `tags: ${(input.tags ?? []).join(',')}`,
-    `refs: ${(input.refs ?? []).join(',')}`,
+    `tags: [${(input.tags ?? []).map(String).join(', ')}]`,
+    `refs: [${(input.refs ?? []).map(String).join(', ')}]`,
     `events: board/${seq}-${topic}.events.jsonl`,
     '---',
     ...String(input.body ?? '').split(/\r?\n/).slice(0, 10),
@@ -347,8 +357,8 @@ export function listBoard(mainRoot) {
         from: data.from,
         created_at: data.created_at,
         expires_at: data.expires_at,
-        refs: data.refs ?? [],
-        tags: data.tags ?? [],
+        refs: asList(data.refs),
+        tags: asList(data.tags),
         file,
         eventsFile,
         resolved,

@@ -1,5 +1,5 @@
 /**
- * dsh-brigade — the v3 registry-driven collaboration plugin for DeepSeek Harness.
+ * dsh-brigade — the registry-driven collaboration plugin for DeepSeek Harness.
  *
  * One host plugin owns the whole kernel: the eight tools, the synchronous write
  * guard, the three communication channels, per-agent prompt injection and the

@@ -11,7 +11,7 @@
  * overlap refusal.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -126,6 +126,28 @@ const bound = await call(
   child('sess-child-a', repo),
 );
 assert.equal(bound.isolation.kind, 'agent-worktree');
+assert.equal('context_spec' in reserved, false, 'reserve reply omits context_spec');
+assert.ok(bound.context_spec?.rules?.includes('final report ≤6 lines'), 'the bound child receives the delivery rule');
+assert.ok(Array.isArray(bound.context_spec?.handoff), 'the bound child receives the compact handoff digest');
+const compactView = await call('brigade_query', { view: 'node', task_id: fullId }, root());
+const fullView = await call('brigade_query', { view: 'node', task_id: fullId, compact: false }, root());
+for (const field of ['affinity', 'lessons_used', 'notes', 'evidence', 'assessments', 'impacts']) {
+  assert.equal(compactView.node[field], undefined, `compact node omits ${field}`);
+}
+assert.equal('memory' in compactView, false, 'compact node omits branch memory');
+assert.ok(Array.isArray(compactView.node.accept), 'compact node keeps the task definition');
+assert.ok('memory' in fullView, 'compact:false returns branch memory');
+assert.ok('notes' in fullView.node);
+assert.ok(JSON.stringify(compactView).length < JSON.stringify(fullView).length, 'compact node is smaller');
+const compactTree = await call('brigade_query', { view: 'tree' }, root());
+const fullTree = await call('brigade_query', { view: 'tree', compact: false }, root());
+assert.deepEqual(
+  Object.keys(compactTree.nodes[0]).sort(),
+  ['flow', 'kind', 'status', 'task_id', 'title'],
+  'compact tree carries only the scan fields',
+);
+assert.equal('write' in compactTree.nodes[0], false, 'compact tree omits write domains');
+assert.deepEqual(fullTree.nodes[0].write, ['src']);
 const worktree = join(repo, reserved.isolation.path);
 assert.ok(existsSync(worktree), 'agent worktree exists');
 
@@ -156,11 +178,20 @@ const closed = await call('brigade_close', { task_id: fullId, summary: 'greeter 
 assert.equal(closed.status, 'merging');
 assert.ok(closed.node_head);
 
-step('merge: integration candidate, AC on P, ff publish');
+step('merge: dirty root source is refused, then publish adds two commits');
+const mainBeforeMerge = sh(repo, 'rev-parse', 'HEAD');
+writeFileSync(join(repo, 'root-dirty.txt'), 'not committed\n');
+const refusedMerge = await tools.get('brigade_merge').execute({ task_id: fullId }, root());
+assert.equal(refusedMerge.ok, false, 'full merge refuses a dirty main source');
+assert.equal(refusedMerge.code, 'E_MAIN_DIRTY');
+assert.equal(sh(repo, 'rev-parse', 'HEAD'), mainBeforeMerge, 'the failed merge did not commit root source');
+unlinkSync(join(repo, 'root-dirty.txt'));
 const merged = await call('brigade_merge', { task_id: fullId }, root());
 assert.deepEqual(merged.status, ['done']);
 assert.equal(sh(repo, 'rev-list', '--parents', '-n', '1', merged.P).split(' ').length, 3, 'P has two parents');
 assert.ok(readFileSync(join(repo, 'src', 'greeter.js'), 'utf8').includes('greet'), 'code is in the main tree');
+assert.equal(sh(repo, 'rev-list', '--first-parent', '--count', `${mainBeforeMerge}..HEAD`), '2', 'full merge adds only integration + one metadata commit');
+assert.equal(sh(repo, 'rev-list', '--count', `${mainBeforeMerge}..HEAD`), '3', 'the agent checkpoint is the third reachable commit');
 
 step('plan: fast leaf');
 const fastPlanned = await call(
@@ -184,7 +215,12 @@ assert.equal(fastPlanned.created[0].status, 'planned', 'every step waits for a h
 await approveAll();
 
 step('fast: reserve, bind, write, close publishes and marks done');
-const fastReserved = await call('brigade_claim', { task_id: fastId, reserve_only: true, agent_target: 'dev-fast' }, root());
+const fastReserved = await call(
+  'brigade_claim',
+  { task_id: fastId, reserve_only: true, agent_target: 'dev-fast', include_context: true },
+  root(),
+);
+assert.ok(fastReserved.context_spec?.main_tree, 'include_context:true keeps the opt-in full brief');
 const fastBound = await call(
   'brigade_claim',
   {
@@ -199,9 +235,24 @@ assert.equal(fastBound.isolation.kind, 'ephemeral-worktree');
 mkdirSync(join(fastWorktree, 'src'), { recursive: true });
 writeFileSync(join(fastWorktree, 'src', 'fast.txt'), 'fast\n');
 await call('brigade_update', { task_id: fastId, patch: { notes: [{ kind: 'decision', one_line: 'fast leaf is safe' }] } }, child('sess-child-fast', fastWorktree));
-const fastClosed = await call('brigade_close', { task_id: fastId, summary: 'fast marker' }, child('sess-child-fast', fastWorktree));
+const fastMainBefore = sh(repo, 'rev-parse', 'HEAD');
+writeFileSync(join(repo, 'fast-dirty.txt'), 'not committed\n');
+const refusedFast = await tools
+  .get('brigade_close')
+  .execute({ task_id: fastId, summary: 'fast marker' }, child('sess-child-fast', fastWorktree));
+assert.equal(refusedFast.ok, false, 'fast close refuses a dirty main source');
+assert.equal(refusedFast.code, 'E_MAIN_DIRTY');
+assert.equal(sh(repo, 'rev-parse', 'HEAD'), fastMainBefore, 'the failed fast close did not commit or publish root source');
+unlinkSync(join(repo, 'fast-dirty.txt'));
+const fastClosed = await call(
+  'brigade_close',
+  { task_id: fastId, summary: 'fast marker', mode: 'reverify' },
+  child('sess-child-fast', fastWorktree),
+);
 assert.equal(fastClosed.status, 'done', JSON.stringify(fastClosed));
 assert.ok(existsSync(join(repo, 'src', 'fast.txt')), 'fast candidate published to main');
+assert.equal(sh(repo, 'rev-list', '--first-parent', '--count', `${fastMainBefore}..HEAD`), '2', 'fast publish stays at checkpoint + metadata');
+assert.equal(sh(repo, 'rev-list', '--count', `${fastMainBefore}..HEAD`), '2');
 
 step('overlap: a second agent cannot claim the same domain while occupied');
 const secondPlan = await call(

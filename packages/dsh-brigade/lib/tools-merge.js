@@ -21,7 +21,6 @@ import {
   removeWorktree,
   sourceClean,
   statusNames,
-  commitAllMain,
   commitPaths,
 } from './git.js';
 import {
@@ -46,10 +45,11 @@ import {
 import { withAgentQueue, withMainBarrier, abortOperation, beginOperation, completeOperation, faultPoint, markOperation } from './coordinator.js';
 import { withinDomain } from './tools-work.js';
 import { syncAfterPublish } from './ignored.js';
+import { loadAutomation } from './automation.js';
 
 const output = {
   schema: { type: 'object', additionalProperties: true },
-  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 };
 
 export function mergeTools({ resolveMainRoot, config }) {
@@ -127,14 +127,24 @@ export function mergeTools({ resolveMainRoot, config }) {
               { review: rework.id },
             );
           }
-          const approvalCode = approvalProblem(node, config.approvalTtlHours);
+          const automation = loadAutomation(mainRoot);
+          const approvalCode = approvalProblem(node, config.approvalTtlHours, automation);
           if (approvalCode) {
             fail(
               approvalCode,
-              `${node.task_id} cannot publish without a current human approval`,
-              approvalCode === 'E_APPROVAL_STALE'
-                ? `The approval is older than ${Number(config.approvalTtlHours) > 0 ? config.approvalTtlHours : 24}h; a human re-runs /brigade approve ${node.task_id}.`
-                : `A human runs /brigade approve ${node.task_id}.`,
+              `${node.task_id} cannot publish without a current approval`,
+              approvalCode === 'E_AUTOMATION_DENIED' || approvalCode === 'E_AUTOMATION_EXPIRED'
+                ? `The automation lease is revoked or expired; a human runs /brigade automate on … or /brigade approve ${node.task_id}.`
+                : approvalCode === 'E_APPROVAL_STALE'
+                  ? `The approval no longer matches the plan (or is older than ${Number(config.approvalTtlHours) > 0 ? config.approvalTtlHours : 24}h); a human re-runs /brigade approve ${node.task_id}.`
+                  : `A human runs /brigade approve ${node.task_id}.`,
+            );
+          }
+          if (node.approval?.by === 'delegate' && automation?.allow_merge !== true) {
+            fail(
+              'E_AUTOMATION_DENIED',
+              `${node.task_id} is inside the automation lease, but the lease does not allow merge (allow_merge=false)`,
+              'A human runs /brigade automate on … --merge, or /brigade approve the node.',
             );
           }
           for (const depId of node.depends_on ?? []) {
@@ -195,12 +205,12 @@ export function mergeTools({ resolveMainRoot, config }) {
               ref: integrationBranch,
               phase: 'candidate',
             });
-            // ④ main barrier: commit root source + metadata, prove the base.
+            // ④ main barrier: prove a clean base. Root source is never
+            // auto-committed and no pre-merge metadata commit is written: the
+            // publish adds only the integration merge and one metadata commit.
             m = await withMainBarrier(mainRoot, async () => {
-              commitAllMain(mainRoot, `[brigade-root] source before merging ${snapIds.join(', ')}`);
-              commitPaths(mainRoot, ['brigade'], `[brigade] metadata before merging ${snapIds.join(', ')}`);
               if (!sourceClean(mainRoot, ['brigade'])) {
-                fail('E_MAIN_DIRTY', `main source is dirty: ${statusNames(mainRoot, ['.', ':(exclude)brigade']).join(', ')}`, 'Commit or discard it; a merge only publishes a clean tree.');
+                fail('E_MAIN_DIRTY', `main source is dirty: ${statusNames(mainRoot, ['.', ':(exclude)brigade']).join(', ')}`, 'Commit or discard root source; merge never commits it.');
               }
               const base = headOf(mainRoot);
               const unowned = revList(mainRoot, [h, '--not', base]).filter(
@@ -313,8 +323,10 @@ export function mergeTools({ resolveMainRoot, config }) {
                   assigned_agent: { ...current.assigned_agent, session_id: null, reserved_until: null },
                 });
               }
-              commitPaths(mainRoot, ['brigade'], `[brigade] merge ${snapIds.join(', ')} → ${p.slice(0, 8)}`);
+              // Cascade before the metadata commit so the container's auto-done
+              // state is part of this commit, not an uncommitted registry edit.
               cascadeContainerDone(mainRoot);
+              commitPaths(mainRoot, ['brigade'], `[brigade] merge ${snapIds.join(', ')} → ${p.slice(0, 8)}`);
             }, { ignore: [op.op_id] });
             cleanupIntegration(mainRoot, integrationPath, integrationBranch);
             completeOperation(mainRoot, op);

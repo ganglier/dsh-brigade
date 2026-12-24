@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 
-import { brigadePromptFor, installInjection, nonGitSection, protocolSection } from '../lib/inject.js';
+import { availableSection, brigadePromptFor, installInjection, nonGitSection, protocolSection } from '../lib/inject.js';
 import { makeRepoGate } from '../lib/gate.js';
 import { compactTool } from '../lib/compact.js';
 import { sensitivityOf, setSharedRoots } from '../lib/guard.js';
@@ -20,7 +20,7 @@ import { mergeTools as mergeFactory } from '../lib/tools-merge.js';
 import { postTools as postFactory } from '../lib/tools-post.js';
 import { installCommands } from '../lib/commands.js';
 import { setCwdResolver } from '../lib/context.js';
-import { addBranchWorktree, removeWorktree, repoContext } from '../lib/git.js';
+import { addBranchWorktree, bootstrapWorktree, removeWorktree, repoContext } from '../lib/git.js';
 import { syncAfterPublish } from '../lib/ignored.js';
 import { ensureLayout, saveNode } from '../lib/store.js';
 import { planTools } from '../lib/tools-plan.js';
@@ -66,18 +66,20 @@ const resolveMainRoot = (agent) => {
   }
 };
 
-step('prompt: a gittable workspace gets the brigade protocol');
-assert.match(brigadePromptFor(repo, rootAgent), /registry-driven collaboration/);
+step('prompt: a Git workspace with no active run gets the short pointer');
+assert.equal(brigadePromptFor(repo, rootAgent), availableSection());
+assert.match(brigadePromptFor(repo, rootAgent), /No brigade plan is active/);
 assert.match(protocolSection(), /brigade_plan/);
 
-step('prompt: a non-git workspace explains why the tools are inert');
-assert.match(brigadePromptFor(undefined, plainAgent), /not a Git repository/);
+step('prompt: a non-git workspace pays no prompt section');
+assert.equal(brigadePromptFor(undefined, plainAgent), '');
 assert.match(nonGitSection(), /git init/);
 
 step('prompt: a bound agent gets the node injection block');
 const node = {
   task_id: 'T-001',
   parent_id: null,
+  root_session_id: 'sess-root',
   title: 'adoption probe',
   intent: 'prove the node injection block is produced for a bound session',
   scope: { in: ['src'], out: [] },
@@ -106,6 +108,12 @@ const childAgent = { id: 'sess-child', session: { header: { cwd: repo, parentSes
 const boundText = brigadePromptFor(repo, childAgent);
 assert.match(boundText, /\[node\] T-001/);
 assert.match(boundText, /\[accept\]/);
+
+step('prompt: another root in the same repository is not fed this run');
+const otherRootAgent = { id: 'sess-other', session: { header: { cwd: repo } } };
+const otherChildAgent = { id: 'sess-other-child', session: { header: { cwd: repo, parentSession: 'sess-other' } } };
+assert.equal(brigadePromptFor(repo, otherRootAgent), '');
+assert.equal(brigadePromptFor(repo, otherChildAgent), '');
 
 step('registration: the installed global section resolves the current agent');
 function fakeHost(agent, cwd) {
@@ -142,7 +150,7 @@ assert.equal(typeof gitHost.text, 'function');
 assert.match(gitHost.text(), /registry-driven collaboration/);
 const plainHost = fakeHost(plainAgent, plain);
 installInjection(plainHost.ctx, resolveMainRoot);
-assert.match(plainHost.text(), /not a Git repository/);
+assert.equal(plainHost.text(), '');
 
 step('/brigade doctor: reports the non-git state with enable steps');
 const plainCtx = fakeHost(plainAgent, plain).ctx;
@@ -248,6 +256,10 @@ writeFileSync(join(repo, 'brigade', 'bootstrap.json'), JSON.stringify({ links: [
 const worktree = mkdtempSync(join(tmpdir(), 'brigade-adoption-wt-'));
 addBranchWorktree(repo, join(worktree, 'wt'), git('rev-parse', 'HEAD'), 'brigade/test/bootstrap');
 assert.ok(existsSync(join(worktree, 'wt', 'data', 'seed.txt')), 'manifest link should expose main-tree data');
+mkdirSync(join(repo, '.venv'), { recursive: true });
+writeFileSync(join(repo, '.venv', 'marker.txt'), 'python env\n');
+bootstrapWorktree(join(worktree, 'wt'), repo);
+assert.ok(existsSync(join(worktree, 'wt', '.venv', 'marker.txt')), '.venv should be inherited without a manifest entry');
 removeWorktree(repo, join(worktree, 'wt'));
 
 step('ignored: sync_after_publish copies the allow-listed local evidence back');

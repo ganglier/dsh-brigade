@@ -19,6 +19,8 @@ import { withRepoWrite } from './coordinator.js';
 import { cwdFor } from './context.js';
 import { renderPanel } from './panel.js';
 import { approveSteps } from './approve.js';
+import { describeAutomation, disableAutomation, enableAutomation, loadAutomation, delegateApproval, logEvent, policyAllows } from './automation.js';
+import { planDigest } from './toolkit.js';
 import { runtimeLine } from './runtime.js';
 
 const USAGE = [
@@ -28,6 +30,9 @@ const USAGE = [
   '/brigade override <task_id>   let this node exceed the 3-file step limit (recorded, human-only)',
   '/brigade grant <task_id> <path[,path…]> <hours>   temporary boundary waiver (never waives assess/impact)',
   '/brigade recover             finish publishable operations after a crash, or report what must be resolved by hand',
+  '/brigade automate on --hours N [--merge] [--paths a,b] [--max-files N] [--prefix T-] [--approve-planned]   enable a bounded machine-approval lease',
+  '/brigade automate off        revoke the lease and clear every delegate approval it wrote',
+  '/brigade automate status     show the current lease',
   '/brigade abandon <task_id>   retire a stuck node (not done): fails its unfinished operations and prints the cleanup that remains',
   '/brigade ack <task_id>       acknowledge the unread request inbox of a node\'s agent (close would block on them)',
   '/brigade resolve <seq> [reason]   a HUMAN resolves a board freeze/notice (a model may not lift its own)',
@@ -43,8 +48,8 @@ export function installCommands(ctx, resolveMainRoot, config = {}) {
     () =>
       ctx.commands.register({
         name: 'brigade',
-        description: 'Human-only brigade decisions: approve a step, override the step-size limit, grant a temporary path, recover unfinished operations, show the status panel.',
-        input: { hint: 'approve --all | panel | override T-001 | grant T-001 src/x 24 | recover | status' },
+        description: 'Human-only brigade decisions: approve a step, enable or revoke an automation lease, override the step-size limit, grant a temporary path, recover unfinished operations, show the status panel.',
+        input: { hint: 'approve --all | automate on --hours 24 [--merge] | panel | override T-001 | grant T-001 src/x 24 | recover | status' },
         async handler(invocation) {
           const cwd = cwdFor(invocation.agent);
           const [verb, ...rest] = String(invocation.rawInput ?? '').trim().split(/\s+/).filter(Boolean);
@@ -80,6 +85,7 @@ export function installCommands(ctx, resolveMainRoot, config = {}) {
                 if (verb === 'grant') return { kind: 'success', text: grant(mainRoot, rest) };
                 if (verb === 'recover') return { kind: 'success', text: recover(mainRoot) };
                 if (verb === 'abandon') return { kind: 'success', text: abandon(mainRoot, rest) };
+                if (verb === 'automate') return { kind: 'success', text: automate(mainRoot, rest) };
                 if (verb === 'ack') return { kind: 'success', text: ack(mainRoot, rest) };
                 if (verb === 'resolve') return { kind: 'success', text: resolveBoard(mainRoot, rest) };
                 if (verb === 'tier') return { kind: 'success', text: tier(mainRoot, rest) };
@@ -108,6 +114,93 @@ function approve(mainRoot, rest) {
   const { notes } = approveSteps(mainRoot, { all, ids, note: '/brigade approve' });
   if (notes.length === 0) return 'nothing to approve (only planned steps are approvable).';
   return notes.join('\n');
+}
+
+function adoptPlannedSteps(mainRoot, automation) {
+  const nodes = loadRegistry(mainRoot, { fresh: true });
+  const adopted = [];
+  const skipped = [];
+  for (const node of nodes.values()) {
+    if (node.kind !== 'step' || node.status !== 'planned') continue;
+    const lease = policyAllows(node, automation);
+    if (!lease.ok) {
+      skipped.push({ task_id: node.task_id, reason: lease.reason });
+      continue;
+    }
+    saveNode(mainRoot, {
+      ...node,
+      approval: delegateApproval(automation, planDigest(node)),
+      status: 'ready',
+    });
+    logEvent(mainRoot, {
+      event: 'auto_approve',
+      task_id: node.task_id,
+      grant: automation.grant_id,
+      paths: node.owned_paths?.write ?? [],
+      adopted_existing: true,
+    });
+    adopted.push(node.task_id);
+  }
+  return { adopted, skipped };
+}
+
+function automate(mainRoot, rest) {
+  const sub = rest[0] ?? 'status';
+  if (sub === 'status') return describeAutomation(loadAutomation(mainRoot));
+  if (sub === 'off') {
+    const cleared = disableAutomation(mainRoot);
+    return `automation off: lease revoked, ${cleared} delegate approval${cleared === 1 ? '' : 's'} cleared.`;
+  }
+  if (sub !== 'on') fail('E_INVALID_INPUT', `unknown automate mode "${sub}"`, USAGE);
+  const options = { hours: null, allowMerge: false, paths: [], maxFiles: null, prefix: null, approvePlanned: false };
+  for (let i = 1; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === '--merge') {
+      options.allowMerge = true;
+      continue;
+    }
+    if (arg === '--approve-planned') {
+      options.approvePlanned = true;
+      continue;
+    }
+    if (['--hours', '--max-files', '--prefix', '--paths'].includes(arg)) {
+      const value = rest[i + 1];
+      if (value === undefined) fail('E_INVALID_INPUT', `${arg} needs a value`, USAGE);
+      i += 1;
+      if (arg === '--hours') options.hours = Number(value);
+      if (arg === '--max-files') options.maxFiles = Number(value);
+      if (arg === '--prefix') options.prefix = value;
+      if (arg === '--paths') options.paths = String(value).split(',').map((path) => path.trim()).filter(Boolean);
+      continue;
+    }
+    fail('E_INVALID_INPUT', `unknown automate option "${arg}"`, USAGE);
+  }
+  if (!Number.isFinite(options.hours) || options.hours <= 0) {
+    fail('E_INVALID_INPUT', '--hours is required (e.g. --hours 24)', USAGE);
+  }
+  const automation = enableAutomation(mainRoot, options);
+  const planned = [...loadRegistry(mainRoot, { fresh: true }).values()].filter(
+    (node) => node.kind === 'step' && node.status === 'planned',
+  );
+  const lines = [
+    `automation on ${automation.grant_id} until ${automation.expires_at}`,
+    `scope: paths ${automation.paths.join(',') || '*'} · max_files ${automation.max_files ?? '*'} · prefix ${automation.task_prefix ?? '*'}`,
+    automation.allow_merge
+      ? 'merge to main: allowed (the integration candidate and acceptance checks still run)'
+      : 'merge to main: still needs /brigade approve on each node',
+    'every auto decision is appended to brigade/automation.log; /brigade automate off revokes it',
+  ];
+  if (options.approvePlanned) {
+    const { adopted, skipped } = adoptPlannedSteps(mainRoot, automation);
+    lines.push(`existing planned: approved ${adopted.length} inside the lease, left ${skipped.length} for human approval`);
+    if (skipped.length > 0) {
+      const sample = skipped.slice(0, 5).map((entry) => `${entry.task_id} (${entry.reason})`).join('; ');
+      lines.push(`still human-gated: ${sample}${skipped.length > 5 ? `; +${skipped.length - 5} more` : ''}`);
+    }
+  } else if (planned.length > 0) {
+    lines.push(`${planned.length} step(s) were already planned and stay human-gated; re-run with --approve-planned to adopt the ones inside this lease`);
+  }
+  return lines.join('\n');
 }
 
 function override(mainRoot, rest) {

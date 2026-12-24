@@ -12,6 +12,7 @@
 import { headOf, mainBranchOf } from './git.js';
 import { loadOperations, loadPolicy, loadRegistry } from './store.js';
 import { approvalProblem } from './toolkit.js';
+import { describeAutomation, loadAutomation } from './automation.js';
 
 const BAR = 20;
 const NODE_ROWS = 40;
@@ -26,8 +27,15 @@ function evidenceCount(node) {
   return (node.evidence ?? []).filter((item) => item.status !== 'superseded').length;
 }
 
-function approvalTag(node, ttl) {
+function approvalTag(node, ttl, automation) {
   if (node.status === 'done' || node.status === 'abandoned') return '';
+  if (node.approval?.by === 'delegate') {
+    const problem = approvalProblem(node, ttl, automation);
+    if (problem === 'E_AUTOMATION_EXPIRED') return 'lease expired';
+    if (problem === 'E_AUTOMATION_DENIED') return 'lease revoked';
+    if (problem === 'E_APPROVAL_STALE') return 'approval stale';
+    return automation?.allow_merge ? 'auto (merge ok)' : 'auto (no merge)';
+  }
   const problem = approvalProblem(node, ttl);
   if (problem === 'E_APPROVAL_REQUIRED') return 'needs approve';
   if (problem === 'E_APPROVAL_STALE') return 'approval stale';
@@ -66,8 +74,9 @@ export function panelSnapshot(mainRoot, config = {}) {
   const done = counts.done ?? 0;
   const filled = total === 0 ? 0 : Math.round((done / total) * BAR);
   const ttl = config.approvalTtlHours ?? 24;
+  const automation = loadAutomation(mainRoot);
   const pendingApproval = steps.filter(
-    (node) => !['done', 'abandoned'].includes(node.status) && approvalProblem(node, ttl) !== undefined,
+    (node) => !['done', 'abandoned'].includes(node.status) && approvalProblem(node, ttl, automation) !== undefined,
   );
   const ops = loadOperations(mainRoot).filter((op) => op.phase !== 'completed');
 
@@ -94,10 +103,20 @@ export function panelSnapshot(mainRoot, config = {}) {
       pending: pendingApproval.map((node) => ({
         task_id: node.task_id,
         status: node.status,
-        stale: approvalProblem(node, ttl) === 'E_APPROVAL_STALE',
+        stale: approvalProblem(node, ttl, automation) === 'E_APPROVAL_STALE',
       })),
       command: pendingApproval.length > 1 ? '/brigade approve --all' : `/brigade approve ${pendingApproval[0]?.task_id ?? ''}`,
     },
+    automation: automation
+      ? {
+        grant: automation.grant_id,
+        expires_at: automation.expires_at,
+        allow_merge: automation.allow_merge === true,
+        paths: automation.paths ?? [],
+        max_files: automation.max_files ?? null,
+        task_prefix: automation.task_prefix ?? null,
+      }
+      : null,
     operations: ops.slice(0, 20).map((op) => ({ op_id: op.op_id, kind: op.kind, phase: op.phase })),
     nodes: steps.slice(0, NODE_ROWS).map((node) => ({
       task_id: node.task_id,
@@ -107,7 +126,7 @@ export function panelSnapshot(mainRoot, config = {}) {
       paths: shortPaths(node.owned_paths?.write),
       accepts: node.accept?.length ?? 0,
       evidence: evidenceCount(node),
-      approval: approvalTag(node, ttl),
+      approval: approvalTag(node, ttl, automation),
     })),
     truncated: Math.max(0, steps.length - NODE_ROWS),
     next: nextAction(steps, pendingApproval, ops) ?? null,
@@ -127,6 +146,7 @@ export function renderPanel(mainRoot, config = {}) {
   lines.push(
     `progress  [${'#'.repeat(panel.progress.filled)}${'-'.repeat(panel.progress.bar - panel.progress.filled)}] ${panel.progress.done}/${panel.progress.total} done · ${summary || 'empty'}`,
   );
+  lines.push(`automation  ${describeAutomation(loadAutomation(mainRoot))}`);
 
   const pending = panel.approvals.pending;
   if (pending.length === 0) {

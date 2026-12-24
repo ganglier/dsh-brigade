@@ -6,7 +6,7 @@
  * codes and porcelain text. Git is spawned directly, never through a shell.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { brigadeError, fail } from './util.js';
 
@@ -264,6 +264,12 @@ export function hasGitTransaction(cwd) {
   ) || existsSync(join(absolute, 'rebase-merge')) || existsSync(join(absolute, 'rebase-apply'));
 }
 
+/** Branch currently checked out at a worktree; empty for detached or unreadable HEAD. */
+export function checkedOutBranch(worktree) {
+  const result = gitRaw(worktree, ['branch', '--show-current']);
+  return result.code === 0 ? result.stdout.trim() : '';
+}
+
 /** Best-effort sparse checkout that hides `brigade/` from an agent worktree. */
 function hideMetadata(worktree) {
   const result = gitRaw(worktree, ['sparse-checkout', 'set', '--no-cone', '/*', '!/brigade/']);
@@ -288,16 +294,22 @@ function readBootstrapManifest(mainRoot) {
   }
 }
 
-/** Junction dirs and copy files/dirs so acceptance commands can run. */
-function bootstrap(worktree, mainRoot) {
+/**
+ * Junction dirs and copy files/dirs so acceptance commands can run.
+ * `node_modules` and the common Python virtualenv directories are inherited by
+ * default; the manifest adds project-specific paths. Re-running is safe and is
+ * also how an existing worktree picks up dependencies installed after creation.
+ */
+export function bootstrapWorktree(worktree, mainRoot) {
   const manifest = readBootstrapManifest(mainRoot);
-  for (const rel of ['node_modules', ...manifest.links]) {
+  for (const rel of new Set(['node_modules', '.venv', 'venv', ...manifest.links])) {
     const source = join(mainRoot, rel);
     const target = join(worktree, rel);
     if (!existsSync(source) || existsSync(target)) continue;
     try {
-      const stat = lstatSync(source);
-      if (stat.isDirectory()) {
+      // stat (not lstat) follows a virtualenv or node_modules that is itself a
+      // junction in the main tree; the new worktree link points at the same dir.
+      if (statSync(source).isDirectory()) {
         mkdirSync(join(target, '..'), { recursive: true });
         symlinkSync(source, target, 'junction');
       } else {
@@ -307,13 +319,13 @@ function bootstrap(worktree, mainRoot) {
       /* a missing bootstrap is reported by the AC itself, not by us */
     }
   }
-  for (const rel of ['.env', '.env.local', ...manifest.copies]) {
+  for (const rel of new Set(['.env', '.env.local', ...manifest.copies])) {
     const source = join(mainRoot, rel);
     const target = join(worktree, rel);
     if (!existsSync(source) || existsSync(target)) continue;
     try {
       mkdirSync(join(target, '..'), { recursive: true });
-      if (lstatSync(source).isDirectory()) cpSync(source, target, { recursive: true });
+      if (statSync(source).isDirectory()) cpSync(source, target, { recursive: true });
       else copyFileSync(source, target);
     } catch {
       /* same */
@@ -350,7 +362,7 @@ export function addDetachedWorktree(mainRoot, path, base) {
   mkdirSync(join(path, '..'), { recursive: true });
   git(mainRoot, ['worktree', 'add', '--detach', path, base]);
   hideMetadata(path);
-  bootstrap(path, mainRoot);
+  bootstrapWorktree(path, mainRoot);
   return path;
 }
 
@@ -359,7 +371,7 @@ export function addBranchWorktree(mainRoot, path, base, branch) {
   mkdirSync(join(path, '..'), { recursive: true });
   git(mainRoot, ['worktree', 'add', '-b', branch, path, base]);
   hideMetadata(path);
-  bootstrap(path, mainRoot);
+  bootstrapWorktree(path, mainRoot);
   return path;
 }
 
